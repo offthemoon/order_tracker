@@ -34,7 +34,7 @@ export interface ParsedEmail {
  * Bump whenever detection rules change. Sync keys its "already scanned" cache
  * on this, so every inbox is re-checked once with the new rules (no Reset needed).
  */
-export const PARSER_VERSION = 8
+export const PARSER_VERSION = 9
 
 /** Cheap subject filter so sync only downloads full bodies of likely order emails. */
 export const SUBJECT_HINT = /order|ship|deliver|cancel|refund|return|package|purchase|receipt|track|arriv|dispatch|confirm|thank|invoice|on (?:its|the) way|out for/i
@@ -164,7 +164,7 @@ export function extractItemCount(retailer: string, text: string): number | undef
 }
 
 // ---------- shipping address ----------
-const SHIP_HEADING = /\b(?:shipping address|ship(?:ping|ped)? to|deliver(?:ing|ed)? to|delivery address|sent to)\b[ \t]*:?/gi
+const SHIP_HEADING = /\b(?:shipping address|ship(?:ping|ped)? to|deliver(?:s|ing|ed)? to|delivery address|sent to)\b[ \t]*:?/gi
 // Text after these isn't the shipping address any more.
 const SHIP_STOP = /\b(?:billing|bill to|payment|order summary|order details|subtotal|items? in (?:this|your) order|phone|email)\b/i
 // "TX 78701", "Austin TX 78701-1234", optionally followed by the country.
@@ -272,7 +272,8 @@ export function explainEmail(e: RawEmail): Explanation {
     messageId: e.messageId,
     total: extractTotal(body),
     items: extractItemCount(retailer, body),
-    shipTo: extractShipTo(body),
+    // Some plain-text parts leave the address out: fall back to the HTML part.
+    shipTo: extractShipTo(body) ?? (e.htmlText ? extractShipTo(e.htmlText.slice(0, 20000)) : undefined),
     trackingNumber: tracking?.trackingNumber,
     carrier: tracking?.carrier
   }

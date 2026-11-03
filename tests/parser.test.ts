@@ -331,6 +331,47 @@ test('ship-to: boilerplate and billing-only emails give nothing', () => {
   assert.equal(extractShipTo('Questions about ship to store? Help center.\n\nShipping address:\nJane Doe\n1 Pine St\nBoise, ID 83702')?.zip, '83702')
 })
 
+// Layout copied from a real Target confirmation (personal details replaced).
+const TGT_CONFIRM = `Thanks for your order, Jane!
+Placed October 28, 2026
+Order total
+$149.78
+Visit order details
+Shipping
+Delivers to:
+Jane Doe
+123 Main St
+Austin, TX 78701
+Pokémon Trading Card Game: 30th Celebration Elite Trainer Box
+Qty: 2
+$69.99 / ea
+Arrives Mon, Nov 16`
+
+test('ship-to: Target "Delivers to:" confirmation', () => {
+  const tgt = { fromName: 'Target', fromAddress: 'orders@oe.target.com' }
+  const p = parseEmail(mk({ ...tgt, subject: "Thanks for shopping with us! Here's your order #:912003456789.", text: TGT_CONFIRM }))!
+  assert.equal(p.retailer, 'Target')
+  assert.deepEqual(p.shipTo, { name: 'Jane Doe', street: '123 Main St', city: 'Austin', state: 'TX', zip: '78701' })
+  assert.equal(p.items, 2)
+})
+
+test('ship-to: read from the HTML part when the plain text leaves it out', () => {
+  const tgt = { fromName: 'Target', fromAddress: 'orders@oe.target.com' }
+  const p = parseEmail(mk({ ...tgt, subject: 'Your order #912003456789', text: 'Thanks for your order!', htmlText: TGT_CONFIRM }))!
+  assert.equal(p.shipTo?.zip, '78701')
+})
+
+test('ship-to: re-checking an old email fills in the address and keeps a manual status', () => {
+  const tgt = { fromName: 'Target', fromAddress: 'orders@oe.target.com' }
+  const subject = "Thanks for shopping with us! Here's your order #:912003456789."
+  const old = parseEmail(mk({ ...tgt, messageId: 'r1', subject, text: 'Thanks for your order!' }))!
+  const [o] = setStatuses(mergeIntoOrders([], [old]), ['target:912003456789'], 'cancelled')
+  const [after] = mergeIntoOrders([o], [parseEmail(mk({ ...tgt, messageId: 'r1', subject, text: TGT_CONFIRM }))!])
+  assert.equal(after.shipTo?.street, '123 Main St')
+  assert.equal(after.status, 'cancelled')
+  assert.equal(after.events.length, 1)
+})
+
 test('ship-to is saved on the order', () => {
   const pkc = { fromName: 'Pokémon Center', fromAddress: 'orders@em.pokemoncenter.com' }
   const p = parseEmail(mk({ ...pkc, subject: 'Thanks for shopping at Pokémon Center!', text: 'Order Number: P009999999\nShipping Address\nJane Doe\n123 Main St\nAustin, TX 78701' }))!

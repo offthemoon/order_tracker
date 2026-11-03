@@ -5,5 +5,5 @@ out
 .DS_Store
 pokemoncenter.txt
 dist
-
+pokedelivered.txt
 samples/
