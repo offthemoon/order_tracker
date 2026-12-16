@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Order } from '@shared/types'
 import { parseMoney } from '../status'
 import logo from '../assets/summit.svg'
-import pokemonCenterImg from '../assets/stores/pokemon-center.png'
+import pokemonCenterImg from '../assets/pkc.png'
 
 interface Props {
   /** Orders already narrowed by the dashboard's date range and account filter. */
