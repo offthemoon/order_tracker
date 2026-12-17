@@ -159,6 +159,8 @@ export interface RunUpdate {
   /** HTTP status of the main document. */
   httpStatus?: number
   error?: string
+  /** The proxy this task connects through (host:port), if any. */
+  proxy?: string
   at: string
 }
 
@@ -167,25 +169,15 @@ export const PHASE_STATUS: Record<RunPhase, TaskStatus> = {
   queued: 'running', loading: 'running', open: 'running', error: 'failed', stopped: 'idle'
 }
 
-// ---- Proxy (one for the whole hidden browser) ----
+// ---- Proxies (a list; each task in a group gets its own, see proxyForIndex) ----
 
-/** What the renderer sees. The password never leaves the main process. */
+/** What the renderer sees of one proxy. The password never leaves the main process. */
 export interface ProxyPublic {
   /** Empty = no proxy. Normalized, e.g. http://host:8080 */
   server: string
   username: string
   hasPassword: boolean
 }
-
-/** Sent renderer → main to save. Empty password keeps the saved one unless clearPassword. */
-export interface ProxyInput {
-  server: string
-  username: string
-  password?: string
-  clearPassword?: boolean
-}
-
-export const NO_PROXY: ProxyPublic = { server: '', username: '', hasPassword: false }
 
 const PROXY_SCHEMES = ['http:', 'https:', 'socks4:', 'socks5:']
 
@@ -231,4 +223,56 @@ export function splitProxyLine(raw: string): { server: string; username: string;
   if (!m) return null
   const parsed = parseProxyServer(`${m[1]}:${m[2]}`)
   return 'error' in parsed ? null : { server: parsed.server, username: m[3], password: m[4] }
+}
+
+// ---- Proxy list (one proxy per task) ----
+
+export interface ProxyEntry {
+  server: string
+  username: string
+  password: string
+}
+
+export const MAX_PROXIES = 1000
+
+/** One line of the proxy list: "host:port", "host:port:username:password", or with a scheme. */
+export function parseProxyLine(raw: string): ProxyEntry | { error: string } {
+  const sp = splitProxyLine(raw)
+  const entry = sp ?? (() => {
+    const parsed = parseProxyServer(raw)
+    return 'error' in parsed ? parsed : { server: parsed.server, username: '', password: '' }
+  })()
+  if ('error' in entry) return entry
+  const problem = proxyAuthProblem(entry.server, entry.username)
+  return problem ? { error: problem } : entry
+}
+
+/**
+ * The whole list, one proxy per line. Blank lines and lines starting with # are skipped,
+ * exact duplicates are dropped. Errors name the line.
+ */
+export function parseProxyList(text: string): { proxies: ProxyEntry[] } | { error: string } {
+  const proxies: ProxyEntry[] = []
+  const seen = new Set<string>()
+  const lines = text.split(/\r?\n/)
+  for (const [i, line] of lines.entries()) {
+    const raw = line.trim()
+    if (!raw || raw.startsWith('#')) continue
+    const p = parseProxyLine(raw)
+    if ('error' in p) return { error: `Line ${i + 1} (${raw.length > 40 ? raw.slice(0, 40) + '…' : raw}): ${p.error}` }
+    const key = `${p.server}|${p.username}|${p.password}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    proxies.push(p)
+    if (proxies.length > MAX_PROXIES) return { error: `At most ${MAX_PROXIES} proxies.` }
+  }
+  return { proxies }
+}
+
+/**
+ * The proxy for the task at `index` in its group: task 1 gets proxy 1, task 2 proxy 2, …
+ * With fewer proxies than tasks the list wraps around. Null = connect directly.
+ */
+export function proxyForIndex<T>(proxies: T[], index: number): T | null {
+  return proxies.length && index >= 0 ? proxies[index % proxies.length] : null
 }

@@ -5,7 +5,7 @@ import * as store from './store'
 import { diagnose, syncAll, testConnection } from './imap'
 import { removeAccount, setStatuses } from './parser'
 import { TaskRunner, type StartJob } from './runner'
-import { PHASE_STATUS, type ProxyInput, type RunUpdate } from '../shared/tasks'
+import { PHASE_STATUS, proxyForIndex, type RunUpdate } from '../shared/tasks'
 
 // saved passwords don't change. What people see comes from productName.
 app.setName('order-tracker')
@@ -128,15 +128,9 @@ const runner = new TaskRunner((u: RunUpdate) => {
   void store.setTaskStatus(u.taskId, PHASE_STATUS[u.phase]).catch(() => {})
 }, { executablePath: process.env.SUMMIT_BROWSER_PATH || undefined })
 const taskWindows = new Map<string, BrowserWindow>()
-const loadProxy = async () => runner.setProxy(await store.getProxyFull().catch(() => null))
-
-ipcMain.handle('proxy:get', () => store.getProxy())
-// New setting applies to tasks started after saving; open tasks keep theirs until stopped.
-ipcMain.handle('proxy:save', async (_e, input: ProxyInput) => {
-  const saved = await store.saveProxy(input)
-  await loadProxy()
-  return saved
-})
+ipcMain.handle('proxy:get', () => store.getProxies())
+// A new list applies to tasks started after saving; open tasks keep theirs until stopped.
+ipcMain.handle('proxy:save', (_e, text: string) => store.saveProxies(typeof text === 'string' ? text : ''))
 let quitting = false
 
 /** Stop = really close the task's window and wipe its session. */
@@ -150,9 +144,15 @@ async function destroyTaskWindow(taskId: string): Promise<void> {
   }
 }
 
-ipcMain.handle('tasks:start', (_e, jobs: StartJob[]) => {
+ipcMain.handle('tasks:start', async (_e, jobs: { taskId: string; url: string; index: number }[]) => {
   if (!Array.isArray(jobs)) return
-  runner.start(jobs.filter(j => j && typeof j.taskId === 'string' && typeof j.url === 'string').slice(0, 500))
+  // Each task gets its own proxy: the one at its position in its group (task 1 → proxy 1, …).
+  // The renderer sends the position: its list can be newer than the saved one.
+  const proxies = await store.getProxiesFull().catch(() => [])
+  runner.start(jobs
+    .filter(j => j && typeof j.taskId === 'string' && typeof j.url === 'string')
+    .slice(0, 500)
+    .map((j): StartJob => ({ taskId: j.taskId, url: j.url, proxy: proxyForIndex(proxies, Number.isInteger(j.index) ? j.index : -1) })))
 })
 ipcMain.handle('tasks:stop', async (_e, ids: string[]) => {
   if (!Array.isArray(ids)) return
@@ -240,7 +240,7 @@ ipcMain.handle('orders:clear', async () => {
 app.whenReady().then(() => {
   // macOS ignores the window icon; without this the Dock shows the default Electron one.
   if (process.platform === 'darwin') app.dock?.setIcon(ICON)
-  void Promise.allSettled([store.resetRunningTasks(), loadProxy()]).finally(createWindow)
+  void store.resetRunningTasks().catch(() => {}).finally(createWindow)
   app.on('activate', () => {
     if (!win) createWindow()
   })

@@ -418,3 +418,20 @@ test('order details only in the HTML part: falls back to it', () => {
   assert.equal(p?.status, 'delivered')
   assert.equal(p?.orderNumber, 'P001234567')
 })
+
+// Costco: bare "Total" row at the end of a long HTML email, after a Subtotal row,
+// with a plain-text part that leaves the prices out.
+test('costco: final "Total" row read from the end of a long HTML part', () => {
+  const costco = { fromName: 'Costco.com', fromAddress: 'costco@online.costco.com' }
+  const html = `Thank you for your order!\nOrder Number: 1234567890\n${'filler line\n'.repeat(3000)}` +
+    `Subtotal\n $289.99\nShipping & Handling\n $0.00\nTax\n $19.60\nTotal\n                         $309.59\n`
+  const p = parseEmail(mk({ ...costco, subject: 'Your Costco.com Order Number 1234567890 Has Been Received', text: 'Thank you for your order! Order Number: 1234567890', htmlText: html }))!
+  assert.equal(p.retailer, 'Costco')
+  assert.equal(p.total, '$309.59')
+})
+
+test('total: labeled totals win; Subtotal and Item Total are skipped', () => {
+  assert.equal(parseEmail(mk({ subject: 'Order #112-1234567-7654321', text: 'Subtotal: $10.00\nOrder Total: $12.00' }))?.total, '$12.00')
+  assert.equal(parseEmail(mk({ subject: 'Order #112-1234567-7654321', text: 'Subtotal $10.00\nItem Total $10.00\nTotal $11.50' }))?.total, '$11.50')
+  assert.equal(parseEmail(mk({ subject: 'Order #112-1234567-7654321', text: 'Subtotal $10.00' }))?.total, undefined)
+})

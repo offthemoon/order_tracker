@@ -34,7 +34,7 @@ export interface ParsedEmail {
  * Bump whenever detection rules change. Sync keys its "already scanned" cache
  * on this, so every inbox is re-checked once with the new rules (no Reset needed).
  */
-export const PARSER_VERSION = 9
+export const PARSER_VERSION = 10
 
 /** Cheap subject filter so sync only downloads full bodies of likely order emails. */
 export const SUBJECT_HINT = /order|ship|deliver|cancel|refund|return|package|purchase|receipt|track|arriv|dispatch|confirm|thank|invoice|on (?:its|the) way|out for/i
@@ -147,9 +147,17 @@ export function extractTracking(text: string): { trackingNumber: string; carrier
 }
 
 // ---------- misc ----------
+// "Order Total: $45.99" and friends: unambiguous, so the first one wins.
+const LABELED_TOTAL = /\b(?:order total|grand total|total charged|amount charged|total paid)\s*:?\s*\$\s?([\d,]+\.\d{2})/i
+// A bare "Total" row (Costco). \b skips "Subtotal"; the lookbehind skips "Item Total" etc.
+const PLAIN_TOTAL = /(?<!\b(?:sub|items?|merchandise|product)\s?)\btotal\s*:?\s*\$\s?([\d,]+\.\d{2})/gi
+
 export function extractTotal(text: string): string | undefined {
-  const m = text.match(/(?:order total|grand total|total charged|total)\s*:?\s*\$\s?([\d,]+\.\d{2})/i)
-  return m ? `$${m[1]}` : undefined
+  const labeled = text.match(LABELED_TOTAL)
+  if (labeled) return `$${labeled[1]}`
+  // The final total row comes after any per-section totals, so take the last one.
+  const plain = [...text.matchAll(PLAIN_TOTAL)].pop()
+  return plain ? `$${plain[1]}` : undefined
 }
 
 /** Stores whose emails list one "Qty: N" line per product. */
@@ -270,7 +278,9 @@ export function explainEmail(e: RawEmail): Explanation {
     date: e.date.toISOString(),
     subject: e.subject,
     messageId: e.messageId,
-    total: extractTotal(body),
+    // Whole bodies, not the 20k slice: long HTML emails (Costco) put the total at the very end.
+    // Some plain-text parts leave the total out: fall back to the HTML part.
+    total: extractTotal(e.text) ?? (e.htmlText ? extractTotal(e.htmlText) : undefined),
     items: extractItemCount(retailer, body),
     // Some plain-text parts leave the address out: fall back to the HTML part.
     shipTo: extractShipTo(body) ?? (e.htmlText ? extractShipTo(e.htmlText.slice(0, 20000)) : undefined),

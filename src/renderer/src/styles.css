@@ -299,3 +299,8 @@ select.cell.store option { color: var(--text); }
 .proxy-btn { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proxy-btn.on { color: #3ecf8e; border-color: #3ecf8e55; }
 .modal .check { flex-direction: row; align-items: center; gap: 8px; }
+.proxy-list-label { display: flex; flex-direction: column; gap: 6px; }
+.proxy-list-label textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; outline: none; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: inherit; }
+.proxy-list-label textarea:focus { border-color: var(--primary); }
+.proxy-saved ol { margin: 6px 0 0; padding-left: 22px; max-height: 120px; overflow: auto; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.tg-via { flex-shrink: 0; white-space: nowrap; }

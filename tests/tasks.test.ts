@@ -96,6 +96,43 @@ test('proxy address: normalized and validated', async () => {
   assert.equal(proxyAuthProblem('http://h:1', 'me'), null)
 })
 
+test('proxy list: one per line, each task gets its own by position', async () => {
+  const { parseProxyList, proxyForIndex } = await import('../src/shared/tasks')
+  const r = parseProxyList('1.1.1.1:8000:u1:p1\n\n# comment\n2.2.2.2:8001\r\nsocks5://3.3.3.3:1080\n1.1.1.1:8000:u1:p1')
+  assert.ok('proxies' in r)
+  assert.deepEqual(r.proxies.map(p => p.server), ['http://1.1.1.1:8000', 'http://2.2.2.2:8001', 'socks5://3.3.3.3:1080'])
+  assert.deepEqual(r.proxies[0], { server: 'http://1.1.1.1:8000', username: 'u1', password: 'p1' })
+  // Task 1 → proxy 1, task 2 → proxy 2, …, then wraps.
+  assert.equal(proxyForIndex(r.proxies, 0), r.proxies[0])
+  assert.equal(proxyForIndex(r.proxies, 1), r.proxies[1])
+  assert.equal(proxyForIndex(r.proxies, 3), r.proxies[0])
+  assert.equal(proxyForIndex([], 0), null)
+  assert.equal(proxyForIndex(r.proxies, -1), null)
+  assert.deepEqual(parseProxyList('  \n'), { proxies: [] })
+  const bad = parseProxyList('1.1.1.1:8000\nnope')
+  assert.ok('error' in bad && /^Line 2/.test(bad.error))
+  assert.ok('error' in parseProxyList('socks5://h:1080:me:pw'))
+})
+
+test('runner: each task loads through its own proxy', async () => {
+  const { TaskRunner } = await import('../src/main/runner')
+  const updates: { taskId: string; phase: string; proxy?: string }[] = []
+  const runner = new TaskRunner(u => updates.push(u), { channels: [], maxConcurrentLoads: 0 })
+  runner.start([
+    { taskId: 'a', url: 'http://a.example', proxy: { server: 'http://1.1.1.1:8000', username: 'u', password: 'p' } },
+    { taskId: 'b', url: 'http://b.example', proxy: { server: 'http://2.2.2.2:8000' } },
+    { taskId: 'c', url: 'http://c.example' }
+  ])
+  // maxConcurrentLoads 0 keeps them queued, so no browser is launched.
+  const queue = (runner as unknown as { queue: { taskId: string; proxy: unknown }[] }).queue
+  assert.deepEqual(queue.map(j => [j.taskId, j.proxy]), [
+    ['a', { server: 'http://1.1.1.1:8000', username: 'u', password: 'p' }],
+    ['b', { server: 'http://2.2.2.2:8000', username: undefined, password: undefined }],
+    ['c', null]
+  ])
+  await runner.shutdown()
+})
+
 test('proxy: provider format host:port:user:pass and clear errors', async () => {
   const { parseProxyServer, splitProxyLine } = await import('../src/shared/tasks')
   assert.deepEqual(splitProxyLine('12.34.56.78:8000:userName:PassWord'), { server: 'http://12.34.56.78:8000', username: 'userName', password: 'PassWord' })

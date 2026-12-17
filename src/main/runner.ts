@@ -1,6 +1,6 @@
 // Task runner: loads each task's link in a hidden browser.
 // One headless Chromium (the user's installed Edge or Chrome) is shared; every task gets
-// its own isolated context (separate cookies/storage). No Electron imports here, so it can
+// its own isolated context (separate cookies/storage) and its own proxy. No Electron imports here, so it can
 // be tested on its own.
 
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core'
@@ -10,7 +10,12 @@ export type { RunPhase, RunUpdate } from '../shared/tasks'
 export interface StartJob {
   taskId: string
   url: string
+  /** This task's own proxy (null/absent = connect directly). */
+  proxy?: RunnerProxy | null
 }
+
+const cleanProxy = (p?: RunnerProxy | null): RunnerProxy | null =>
+  p?.server ? { server: p.server, username: p.username || undefined, password: p.password || undefined } : null
 
 export interface RunnerOptions {
   /** How many tabs may be loading at the same time. Open tabs don't count. */
@@ -78,7 +83,6 @@ export class TaskRunner {
   private open = new Map<string, Slot>()
   /** Bumped when a task is stopped, so a load that finishes afterwards is thrown away. */
   private gen = new Map<string, number>()
-  private proxy: RunnerProxy | null = null
 
   constructor(private onUpdate: (u: RunUpdate) => void, opts: Partial<RunnerOptions> = {}) {
     this.opts = { ...DEFAULT_RUNNER_OPTIONS, ...opts }
@@ -86,14 +90,6 @@ export class TaskRunner {
 
   private emit(u: Omit<RunUpdate, 'at'>): void {
     this.onUpdate({ ...u, at: new Date().toISOString() })
-  }
-
-  /**
-   * Proxy for tasks started from now on (null = direct connection). Tasks already open
-   * keep the proxy they were started with until stopped.
-   */
-  setProxy(p: RunnerProxy | null): void {
-    this.proxy = p?.server ? { server: p.server, username: p.username || undefined, password: p.password || undefined } : null
   }
 
   /** Tasks queued, loading or open. */
@@ -117,7 +113,7 @@ export class TaskRunner {
         this.emit({ taskId: job.taskId, phase: 'error', error: `Limit reached: ${this.opts.maxOpen} tabs open at once. Stop some first.` })
         continue
       }
-      this.queue.push({ taskId: job.taskId, url })
+      this.queue.push({ taskId: job.taskId, url, proxy: cleanProxy(job.proxy) })
       this.emit({ taskId: job.taskId, phase: 'queued' })
     }
     this.pump()
@@ -201,9 +197,10 @@ export class TaskRunner {
     const myGen = this.gen.get(job.taskId) ?? 0
     const current = () => (this.gen.get(job.taskId) ?? 0) === myGen
     let context: BrowserContext | null = null
-    const proxy = this.proxy
+    const proxy = job.proxy ?? null
+    const via = proxy ? { proxy: proxy.server.replace(/^\w+:\/\//, '') } : {}
     try {
-      this.emit({ taskId: job.taskId, phase: 'loading', url: job.url })
+      this.emit({ taskId: job.taskId, phase: 'loading', url: job.url, ...via })
       const browser = await this.getBrowser()
       context = await browser.newContext(proxy ? { proxy: { ...proxy } } : {})
       if (this.opts.blockHeavyAssets) {
@@ -214,7 +211,7 @@ export class TaskRunner {
       const resp = await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: this.opts.timeoutMs })
       if (!current()) { await context.close().catch(() => {}); return }
       this.open.set(job.taskId, { context, page, proxy })
-      const info = async () => ({ title: await page.title().catch(() => ''), url: page.url() })
+      const info = async () => ({ title: await page.title().catch(() => ''), url: page.url(), ...via })
       this.emit({ taskId: job.taskId, phase: 'open', httpStatus: resp?.status(), ...(await info()) })
       // Keep the row current if the page navigates or finishes loading later.
       page.on('load', async () => {
@@ -227,7 +224,7 @@ export class TaskRunner {
       })
     } catch (e) {
       await context?.close().catch(() => {})
-      if (current()) this.emit({ taskId: job.taskId, phase: 'error', error: friendlyError((e as Error).message, !!proxy) })
+      if (current()) this.emit({ taskId: job.taskId, phase: 'error', error: friendlyError((e as Error).message, !!proxy), ...via })
     } finally {
       this.loading.delete(job.taskId)
       this.pump()

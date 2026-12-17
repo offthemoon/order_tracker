@@ -4,7 +4,13 @@ import { promises as fs } from 'fs'
 import { basename, join } from 'path'
 import type { ImapAccount, Order, PublicAccount } from '../shared/types'
 import { repairOrderNumbers, repairTracking } from './parser'
-import { NO_PROXY, parseProxyServer, proxyAuthProblem, sanitizeGroups, type ProxyInput, type ProxyPublic, type TaskGroup, type TaskStatus } from '../shared/tasks'
+import { parseProxyList, sanitizeGroups, type ProxyEntry, type ProxyPublic, type TaskGroup, type TaskStatus } from '../shared/tasks'
+
+interface StoredProxy {
+  server: string
+  username: string
+  passwordEnc?: string
+}
 
 interface StoredAccount extends Omit<ImapAccount, 'password'> {
   /** base64 of safeStorage-encrypted password (OS keychain-backed). */
@@ -18,8 +24,10 @@ interface DB {
   seen: Record<string, number[]>
   /** Task groups (2.0). */
   taskGroups?: TaskGroup[]
-  /** Proxy for the hidden task browser. Password is safeStorage-encrypted. */
-  taskProxy?: { server: string; username: string; passwordEnc?: string }
+  /** Proxies for the hidden task browser; each task gets its own. Passwords are safeStorage-encrypted. */
+  taskProxies?: StoredProxy[]
+  /** Single proxy saved by older versions, moved into taskProxies on the next save. */
+  taskProxy?: StoredProxy
   /** v1 single-account field, migrated on load. */
   settings?: Omit<StoredAccount, 'id'> | null
 }
@@ -267,44 +275,43 @@ export async function resetRunningTasks(): Promise<void> {
   if (changed) await save()
 }
 
-export async function getProxy(): Promise<ProxyPublic> {
-  const p = (await load()).taskProxy
-  return p?.server ? { server: p.server, username: p.username ?? '', hasPassword: !!p.passwordEnc } : { ...NO_PROXY }
+/** Saved proxies; a single proxy saved by an older version becomes a list of one. */
+function storedProxies(db: DB): StoredProxy[] {
+  if (!db.taskProxies && db.taskProxy?.server) return [db.taskProxy]
+  return db.taskProxies ?? []
 }
 
-/** Proxy with the password decrypted, for the main process only. Null = no proxy. */
-export async function getProxyFull(): Promise<{ server: string; username: string; password: string } | null> {
-  const p = (await load()).taskProxy
-  if (!p?.server) return null
-  let password = ''
-  if (p.passwordEnc) {
-    try { password = safeStorage.decryptString(Buffer.from(p.passwordEnc, 'base64')) } catch { password = '' }
-  }
-  return { server: p.server, username: p.username ?? '', password }
+export async function getProxies(): Promise<ProxyPublic[]> {
+  return storedProxies(await load()).map(p => ({ server: p.server, username: p.username ?? '', hasPassword: !!p.passwordEnc }))
 }
 
-export async function saveProxy(input: ProxyInput): Promise<ProxyPublic> {
-  const db = await load()
-  const parsed = parseProxyServer(String(input?.server ?? ''))
+/** Proxies with passwords decrypted, for the main process only. */
+export async function getProxiesFull(): Promise<ProxyEntry[]> {
+  return storedProxies(await load()).map(p => {
+    let password = ''
+    if (p.passwordEnc) {
+      try { password = safeStorage.decryptString(Buffer.from(p.passwordEnc, 'base64')) } catch { password = '' }
+    }
+    return { server: p.server, username: p.username ?? '', password }
+  })
+}
+
+/** Replace the whole list with `text`, one proxy per line. Empty text = no proxies. */
+export async function saveProxies(text: string): Promise<ProxyPublic[]> {
+  const parsed = parseProxyList(String(text ?? '').slice(0, 200_000))
   if ('error' in parsed) throw new Error(parsed.error)
-  if (!parsed.server) {
-    db.taskProxy = undefined
-    await save()
-    return { ...NO_PROXY }
+  if (parsed.proxies.some(p => p.password) && !safeStorage.isEncryptionAvailable()) {
+    throw new Error('OS encryption (keychain) is not available; refusing to store proxy passwords in plain text.')
   }
-  const username = String(input.username ?? '').trim().slice(0, 200)
-  const problem = proxyAuthProblem(parsed.server, username)
-  if (problem) throw new Error(problem)
-  const password = typeof input.password === 'string' ? input.password.slice(0, 500) : ''
-  if (password && !safeStorage.isEncryptionAvailable()) {
-    throw new Error('OS encryption (keychain) is not available; refusing to store the proxy password in plain text.')
-  }
-  // Empty password keeps the saved one; no username means no password either.
-  let passwordEnc = input.clearPassword || !username ? undefined : db.taskProxy?.passwordEnc
-  if (password && username) passwordEnc = safeStorage.encryptString(password).toString('base64')
-  db.taskProxy = { server: parsed.server, username, ...(passwordEnc ? { passwordEnc } : {}) }
+  const db = await load()
+  db.taskProxies = parsed.proxies.map(p => ({
+    server: p.server,
+    username: p.username.slice(0, 200),
+    ...(p.password && p.username ? { passwordEnc: safeStorage.encryptString(p.password.slice(0, 500)).toString('base64') } : {})
+  }))
+  db.taskProxy = undefined
   await save()
-  return getProxy()
+  return getProxies()
 }
 
 export async function clearAll(): Promise<void> {
