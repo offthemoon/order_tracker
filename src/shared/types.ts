@@ -1,4 +1,4 @@
-import type { ProxyPublic, RunUpdate, TaskGroup } from './tasks'
+import type { ProxyListAction, ProxyListPublic, RunUpdate, StartTaskJob, TaskGroup } from './tasks'
 // Shared between main, preload and renderer. No Node/DOM imports here.
 
 export type OrderStatus =
@@ -129,13 +129,13 @@ export interface Api {
   getTaskGroups(): Promise<TaskGroup[]>
   /** Saves all task groups; returns them as stored (cleaned, capped at 100 tasks each). */
   saveTaskGroups(groups: TaskGroup[]): Promise<TaskGroup[]>
-  /** Load each task's link in its own hidden browser session. `index` = position in its group, picks its proxy. */
-  startTasks(jobs: { taskId: string; url: string; index: number }[]): Promise<void>
+  /** Load each task's link in its own hidden browser session, through its own proxy from its list. */
+  startTasks(jobs: StartTaskJob[]): Promise<void>
   stopTasks(taskIds: string[]): Promise<void>
-  /** Proxy list for the hidden task browser; each task gets its own (passwords are never returned). */
-  getProxies(): Promise<ProxyPublic[]>
-  /** Replace the list: one proxy per line, empty = connect directly. */
-  saveProxies(text: string): Promise<ProxyPublic[]>
+  /** Saved proxy lists (Proxies section). Passwords are never returned. */
+  getProxyLists(): Promise<ProxyListPublic[]>
+  /** Create, rename, delete a list, or add/remove its proxies. Returns all lists. */
+  proxyListAction(a: ProxyListAction): Promise<ProxyListPublic[]>
   /** Toggle a running task's visible window. Resolves true if it is now on screen. */
   showTask(taskId: string, label?: string): Promise<boolean>
   onTaskWindow(cb: (s: { taskId: string; visible: boolean }) => void): () => void

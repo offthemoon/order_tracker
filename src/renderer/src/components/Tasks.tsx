@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PublicAccount } from '@shared/types'
 import {
-  EMPTY_FIELDS, MAX_TASKS_PER_GROUP, PHASE_STATUS, parseProxyList, TASK_GROUP_TYPES, TASK_STATUSES, addTasks, storeOptions, duplicateTasks, groupTypeLabel, makeGroup, roomLeft,
-  type ProxyPublic, type RunUpdate, type Task, type TaskFields, type TaskGroup, type TaskGroupType, type TaskStatus
+  EMPTY_FIELDS, MAX_TASKS_PER_GROUP, PHASE_STATUS, proxyForIndex, proxyRanks, TASK_GROUP_TYPES, TASK_STATUSES, addTasks, storeOptions, duplicateTasks, groupTypeLabel, makeGroup, roomLeft,
+  type ProxyListPublic, type RunUpdate, type Task, type TaskFields, type TaskGroup, type TaskGroupType, type TaskStatus
 } from '@shared/tasks'
 
 export const TASK_STATUS_META: Record<TaskStatus, { label: string; color: string }> = {
@@ -38,9 +38,11 @@ function validLink(raw: string): boolean {
 
 interface Props {
   accounts: PublicAccount[]
+  /** Go to the Proxies section (to create a proxy list). */
+  onOpenProxies: () => void
 }
 
-export default function Tasks({ accounts }: Props) {
+export default function Tasks({ accounts, onOpenProxies }: Props) {
   const [groups, setGroups] = useState<TaskGroup[] | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(() => {
     try { return localStorage.getItem(SELECTED_KEY) } catch { return null }
@@ -60,12 +62,11 @@ export default function Tasks({ accounts }: Props) {
   const saveTimer = useRef<number | null>(null)
   const pending = useRef<TaskGroup[] | null>(null)
   const [, setTick] = useState(0)
-  const [proxies, setProxies] = useState<ProxyPublic[]>([])
-  const [proxyOpen, setProxyOpen] = useState(false)
+  const [proxyLists, setProxyLists] = useState<ProxyListPublic[]>([])
 
   useEffect(() => {
     window.api.getTaskGroups().then(setGroups)
-    window.api.getProxies?.().then(setProxies).catch(() => {})
+    window.api.getProxyLists?.().then(setProxyLists).catch(() => {})
     // The main process saves run statuses; mirror them here so a later save doesn't undo them.
     const onUpdate = (u: RunUpdate) => {
       if (!u.at) { setTick(n => n + 1); return } // window shown/hidden only
@@ -103,6 +104,10 @@ export default function Tasks({ accounts }: Props) {
   // A different group means a different selection.
   useEffect(() => { setChecked(new Set()); setRenaming(false); setNotice(null); setUndo(null); setEditing(null) }, [group?.id])
 
+  const listById = useMemo(() => new Map(proxyLists.map(l => [l.id, l])), [proxyLists])
+  /** Each task's own proxy: its place among the group's tasks on the same list. */
+  const ranks = useMemo(() => (group ? proxyRanks(group) : new Map<string, number>()), [group])
+
   const updateGroup = (g: TaskGroup) => commit(groups!.map(x => (x.id === g.id ? g : x)))
   const updateTask = (id: string, patch: Partial<Task>) =>
     group && updateGroup({ ...group, tasks: group.tasks.map(t => (t.id === id ? { ...t, ...patch } : t)) })
@@ -138,12 +143,19 @@ export default function Tasks({ accounts }: Props) {
     if (!group) return
     // A new row copies the last task's store/product/account so filling a group is quick.
     const last = group.tasks[group.tasks.length - 1]
-    const { group: g, added } = addTasks(group, last ? { store: last.store, product: last.product, url: last.url, account: last.account, quantity: last.quantity } : {}, 1)
+    // Every task needs a proxy list: without one to copy, ask for it in the create form.
+    if (!last || !listById.has(last.proxyListId)) {
+      setBulk(b => ({ ...b, count: 1, proxyListId: listById.has(b.proxyListId) ? b.proxyListId : '' }))
+      setShowBulk(true)
+      return setNotice(proxyLists.length ? 'Choose a proxy list for the new task.' : 'Create a proxy list in the Proxies section first: every task needs one.')
+    }
+    const { group: g, added } = addTasks(group, { store: last.store, product: last.product, url: last.url, account: last.account, quantity: last.quantity, proxyListId: last.proxyListId }, 1)
     if (!added) return setNotice(`This group is full (${MAX_TASKS_PER_GROUP} tasks).`)
     updateGroup(g)
   }
   const createBulk = () => {
     if (!group) return
+    if (!listById.has(bulk.proxyListId)) return setNotice('Choose a proxy list: every task needs one.')
     const { group: g, added } = addTasks(group, bulk, bulk.count)
     updateGroup(g)
     setNotice(added < bulk.count
@@ -156,6 +168,10 @@ export default function Tasks({ accounts }: Props) {
   const picked = visible.filter(t => checked.has(t.id))
   const allPicked = visible.length > 0 && picked.length === visible.length
   const toggle = (id: string) => setChecked(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n })
+  const setProxyListPicked = (proxyListId: string) => {
+    if (!group || !listById.has(proxyListId)) return
+    updateGroup({ ...group, tasks: group.tasks.map(t => (checked.has(t.id) ? { ...t, proxyListId } : t)) })
+  }
   const setStatusPicked = (s: TaskStatus) => {
     if (!group) return
     updateGroup({ ...group, tasks: group.tasks.map(t => (checked.has(t.id) ? { ...t, status: s } : t)) })
@@ -176,12 +192,18 @@ export default function Tasks({ accounts }: Props) {
 
   // Running tasks in the hidden browser.
   const start = (ts: Task[]) => {
-    const ok = ts.filter(t => !isLive(t.id) && validLink(t.url))
-    const missing = ts.length - ok.length - ts.filter(t => isLive(t.id)).length
-    if (missing > 0) setNotice(`${missing} task${missing === 1 ? ' has' : 's have'} no valid link (http/https). Edit ${missing === 1 ? 'it' : 'them'} to add one.`)
+    const idle = ts.filter(t => !isLive(t.id))
+    const hasProxy = (t: Task) => !!listById.get(t.proxyListId)?.proxies.length
+    const noLink = idle.filter(t => !validLink(t.url))
+    const noProxy = idle.filter(t => validLink(t.url) && !hasProxy(t))
+    const ok = idle.filter(t => validLink(t.url) && hasProxy(t))
+    const problems = [
+      noLink.length ? `${noLink.length} task${noLink.length === 1 ? ' has' : 's have'} no valid link (http/https)` : '',
+      noProxy.length ? `${noProxy.length} task${noProxy.length === 1 ? ' has' : 's have'} no proxy list, or an empty one` : ''
+    ].filter(Boolean)
+    if (problems.length) setNotice(`${problems.join('; ')}. Edit ${noLink.length + noProxy.length === 1 ? 'it' : 'them'} first.`)
     if (!ok.length) return
-    const position = new Map(group?.tasks.map((t, i) => [t.id, i]) ?? [])
-    void window.api.startTasks(ok.map(t => ({ taskId: t.id, url: t.url, index: position.get(t.id) ?? -1 })))
+    void window.api.startTasks(ok.map(t => ({ taskId: t.id, url: t.url, proxyListId: t.proxyListId, rank: ranks.get(t.id) ?? 0 })))
   }
   const stop = (ts: Task[]) => {
     const ids = ts.filter(t => isLive(t.id) || t.status === 'running').map(t => t.id)
@@ -228,7 +250,7 @@ export default function Tasks({ accounts }: Props) {
   const saveEdit = (t: Task) => {
     updateTask(t.id, {
       store: t.store, product: t.product.slice(0, 500), url: t.url.trim().slice(0, 2000), size: t.size.slice(0, 40),
-      quantity: Math.max(1, Math.min(99, Math.round(t.quantity) || 1)), account: t.account, status: t.status
+      quantity: Math.max(1, Math.min(99, Math.round(t.quantity) || 1)), account: t.account, status: t.status, proxyListId: t.proxyListId
     })
     setEditing(null)
   }
@@ -322,12 +344,6 @@ export default function Tasks({ accounts }: Props) {
                 </div>
               </div>
               <div className="tg-actions">
-                <button className={`ghost proxy-btn ${proxies.length ? 'on' : ''}`} onClick={() => setProxyOpen(true)}
-                  title={!proxies.length ? 'Tasks connect directly (no proxy)'
-                    : proxies.length < group.tasks.length ? `Each task gets its own proxy. ${group.tasks.length} tasks but ${proxies.length} proxies, so some tasks share one.`
-                    : 'Each task gets its own proxy (task 1 → proxy 1, task 2 → proxy 2, …)'}>
-                  {proxies.length ? `Proxies: ${proxies.length}` : 'Proxy: off'}
-                </button>
                 <button className="ghost" onClick={() => start(group.tasks)} disabled={!group.tasks.length}>Start all</button>
                 <button className="ghost" onClick={() => stop(group.tasks)} disabled={!group.tasks.some(t => isLive(t.id) || t.status === 'running')}>Stop all</button>
                 <button className="ghost" onClick={addOne} disabled={full}>+ Add task</button>
@@ -365,9 +381,12 @@ export default function Tasks({ accounts }: Props) {
                 <label>Size<input value={bulk.size} placeholder="One size" onChange={e => setBulk({ ...bulk, size: e.target.value })} /></label>
                 <label>Qty<input type="number" min={1} max={99} value={bulk.quantity} onChange={e => setBulk({ ...bulk, quantity: Number(e.target.value) || 1 })} /></label>
                 <label>Account<input list="task-accounts" value={bulk.account} placeholder="email" onChange={e => setBulk({ ...bulk, account: e.target.value })} /></label>
+                <ProxyListField lists={proxyLists} value={bulk.proxyListId} onChange={proxyListId => setBulk({ ...bulk, proxyListId })} onOpenProxies={onOpenProxies}
+                  hint={sharingHint(listById.get(bulk.proxyListId), group, bulk.count)} />
                 <div className="tg-bulk-go">
                   <button type="button" className="ghost" onClick={() => setShowBulk(false)}>Cancel</button>
-                  <button type="submit" className="primary">Create {bulk.count} task{bulk.count === 1 ? '' : 's'}</button>
+                  <button type="submit" className="primary" disabled={!listById.has(bulk.proxyListId)}
+                    title={listById.has(bulk.proxyListId) ? undefined : 'Choose a proxy list first'}>Create {bulk.count} task{bulk.count === 1 ? '' : 's'}</button>
                 </div>
               </form>
             )}
@@ -388,6 +407,10 @@ export default function Tasks({ accounts }: Props) {
                     <option value="">Set status to…</option>
                     {TASK_STATUSES.map(s => <option key={s} value={s}>{TASK_STATUS_META[s].label}</option>)}
                   </select>
+                  <select value="" aria-label="Set proxy list" disabled={!proxyLists.length} onChange={e => e.target.value && setProxyListPicked(e.target.value)}>
+                    <option value="">Set proxy list to…</option>
+                    {proxyLists.map(l => <option key={l.id} value={l.id}>{l.name} ({l.proxies.length})</option>)}
+                  </select>
                   <button className="ghost" onClick={() => start(picked)}>Start</button>
                   <button className="ghost" onClick={() => stop(picked)}>Stop</button>
                   <button className="ghost" onClick={duplicatePicked} disabled={full}>Duplicate</button>
@@ -407,7 +430,7 @@ export default function Tasks({ accounts }: Props) {
                       <th className="cb"><input type="checkbox" aria-label="Select all tasks" checked={allPicked}
                         ref={el => { if (el) el.indeterminate = picked.length > 0 && !allPicked }}
                         onChange={() => setChecked(allPicked ? new Set() : new Set(visible.map(t => t.id)))} /></th>
-                      <th className="num">#</th><th>Store</th><th>Product / SKU</th><th>Size</th><th>Qty</th><th>Account</th><th>Status</th><th>Page</th><th className="actions-col">Actions</th>
+                      <th className="num">#</th><th>Store</th><th>Product / SKU</th><th>Size</th><th>Qty</th><th>Account</th><th>Proxy</th><th>Status</th><th>Page</th><th title="Text of the page's header, checked every 30 seconds without opening it">Header</th><th className="actions-col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -420,8 +443,10 @@ export default function Tasks({ accounts }: Props) {
                         <td>{t.size || <span className="muted">—</span>}</td>
                         <td className="num-left">{t.quantity}</td>
                         <td className="muted small">{t.account || '—'}</td>
+                        <td className="small"><ProxyCell list={listById.get(t.proxyListId)} rank={ranks.get(t.id) ?? 0} chosen={!!t.proxyListId} /></td>
                         <td><TaskBadge s={t.status} /></td>
                         <td className="tg-page"><PageInfo t={t} lv={lv} /></td>
+                        <td className="tg-header"><HeaderText lv={lv} /></td>
                         <td className="actions-col">
                           <div className="row-actions">
                             <button className={`icon-btn start ${on ? 'on' : ''}`}
@@ -446,15 +471,6 @@ export default function Tasks({ accounts }: Props) {
           </>
         )}
       </section>
-
-      {proxyOpen && (
-        <ProxyDialog current={proxies} anyRunning={live.size > 0 && [...live.keys()].some(isLive)}
-          onClose={() => setProxyOpen(false)}
-          onSaved={p => {
-            setProxies(p); setProxyOpen(false)
-            setNotice(p.length ? `${p.length} ${p.length === 1 ? 'proxy' : 'proxies'} saved. Each task you start from now on gets its own (task 1 → proxy 1, …).` : 'Proxies turned off. Tasks you start from now on connect directly.')
-          }} />
-      )}
 
       {editing && (
         <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setEditing(null) }}>
@@ -482,10 +498,12 @@ export default function Tasks({ accounts }: Props) {
               <label>Size<input value={editing.size} placeholder="One size" onChange={e => setEditing({ ...editing, size: e.target.value })} /></label>
               <label>Qty<input type="number" min={1} max={99} value={editing.quantity} onChange={e => setEditing({ ...editing, quantity: Number(e.target.value) || 1 })} /></label>
               <label className="span2">Account<input list="task-accounts" value={editing.account} placeholder="email" onChange={e => setEditing({ ...editing, account: e.target.value })} /></label>
+              <ProxyListField className="span2" lists={proxyLists} value={editing.proxyListId} onChange={proxyListId => setEditing({ ...editing, proxyListId })} onOpenProxies={onOpenProxies} />
             </div>
             <div className="row-end">
               <button type="button" className="ghost" onClick={() => setEditing(null)}>Cancel</button>
-              <button type="submit" className="primary">Save</button>
+              <button type="submit" className="primary" disabled={!listById.has(editing.proxyListId)}
+                title={listById.has(editing.proxyListId) ? undefined : 'Choose a proxy list first'}>Save</button>
             </div>
           </form>
         </div>
@@ -494,70 +512,56 @@ export default function Tasks({ accounts }: Props) {
   )
 }
 
-/**
- * The proxy list. Saved passwords never come back to this window, so the saved list is
- * shown without them and pasting a new list replaces it whole.
- */
-function ProxyDialog({ current, anyRunning, onClose, onSaved }: {
-  current: ProxyPublic[]; anyRunning: boolean; onClose: () => void; onSaved: (p: ProxyPublic[]) => void
+/** Required proxy list picker. With no lists saved, points to the Proxies section instead. */
+function ProxyListField({ lists, value, onChange, onOpenProxies, hint, className }: {
+  lists: ProxyListPublic[]; value: string; onChange: (id: string) => void; onOpenProxies: () => void; hint?: string; className?: string
 }) {
-  const [text, setText] = useState('')
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const parsed = text.trim() ? parseProxyList(text) : null
-  const count = parsed && 'proxies' in parsed ? parsed.proxies.length : 0
-
-  const save = async (off = false) => {
-    setError(null)
-    if (!off) {
-      if (!parsed) return onClose() // nothing pasted: keep the saved list
-      if ('error' in parsed) return setError(parsed.error)
-    }
-    setBusy(true)
-    try {
-      onSaved(await window.api.saveProxies(off ? '' : text))
-    } catch (e) {
-      setError((e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
-    } finally {
-      setBusy(false)
-    }
+  if (!lists.length) {
+    return (
+      <div className={`proxy-field-empty ${className ?? ''}`}>
+        <span className="small warn">Proxy list: none saved yet.</span>
+        <button type="button" className="ghost small-btn" onClick={onOpenProxies}>Create one in Proxies</button>
+      </div>
+    )
   }
-
+  const known = lists.some(l => l.id === value)
   return (
-    <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
-      <form className="modal" role="dialog" aria-modal="true" aria-label="Proxies"
-        onSubmit={e => { e.preventDefault(); void save() }} onKeyDown={e => e.key === 'Escape' && onClose()}>
-        <h2>Proxies</h2>
-        <p className="muted small">
-          Each task gets its own proxy, by its place in the group: task 1 uses proxy 1, task 2 uses proxy 2, and so on.
-          With fewer proxies than tasks the list starts over. The Show window uses the same proxy as its task.
-        </p>
-        {current.length > 0 && (
-          <div className="proxy-saved">
-            <div className="muted small">Saved ({current.length}):</div>
-            <ol className="small">
-              {current.map((p, i) => <li key={i}>{p.server.replace(/^http:\/\//, '')}{p.username ? ` · ${p.username}${p.hasPassword ? ' · password saved' : ''}` : ''}</li>)}
-            </ol>
-          </div>
-        )}
-        <label className="proxy-list-label">{current.length ? 'Paste a new list to replace it' : 'Paste your proxies'}
-          <textarea autoFocus rows={8} value={text} spellCheck={false} autoComplete="off"
-            placeholder={'One per line:\nhost:port\nhost:port:username:password'}
-            onChange={e => { setText(e.target.value); setError(null) }} />
-        </label>
-        {parsed && 'proxies' in parsed && <p className="muted small">{count} {count === 1 ? 'proxy' : 'proxies'} ready to save.</p>}
-        {anyRunning && <p className="muted small">Tasks already running keep their current connection until you stop them.</p>}
-        {(error ?? (parsed && 'error' in parsed ? parsed.error : null)) && <p className="warn small" role="alert">{error ?? (parsed as { error: string }).error}</p>}
-        <div className="row-between">
-          <button type="button" className="ghost danger-text" onClick={() => void save(true)} disabled={busy || !current.length}>Turn off</button>
-          <span className="row-end">
-            <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-            <button type="submit" className="primary" disabled={busy || (!!parsed && 'error' in parsed)}>Save</button>
-          </span>
-        </div>
-      </form>
-    </div>
+    <label className={className}>Proxy list
+      <select value={known ? value : ''} required onChange={e => onChange(e.target.value)}>
+        <option value="" disabled>{value && !known ? 'Deleted list: choose another' : 'Choose a proxy list'}</option>
+        {lists.map(l => <option key={l.id} value={l.id}>{l.name} ({l.proxies.length})</option>)}
+      </select>
+      {hint && <span className="muted small">{hint}</span>}
+    </label>
   )
+}
+
+/** Warns when creating `count` more tasks on a list leaves fewer proxies than tasks. */
+function sharingHint(list: ProxyListPublic | undefined, group: TaskGroup, count: number): string | undefined {
+  if (!list) return undefined
+  const total = group.tasks.filter(t => t.proxyListId === list.id).length + count
+  return total > list.proxies.length ? `${list.proxies.length} proxies for ${total} tasks on this list: some will share.` : undefined
+}
+
+/** The list a task uses and the proxy it gets from it. */
+function ProxyCell({ list, rank, chosen }: { list?: ProxyListPublic; rank: number; chosen: boolean }) {
+  if (!list) return <span className="warn">{chosen ? 'List deleted' : 'None'}</span>
+  const p = proxyForIndex(list.proxies, rank)
+  if (!p) return <span className="warn" title={list.name}>{list.name} · empty</span>
+  const host = p.server.replace(/^\w+:\/\//, '')
+  return (
+    <span className="tg-proxy" title={`${list.name}: proxy ${(rank % list.proxies.length) + 1} of ${list.proxies.length} (${host})`}>
+      <span className="tg-proxy-list">{list.name}</span>
+      <span className="muted mono">{host}</span>
+    </span>
+  )
+}
+
+/** The watched header text of an open task. Re-keyed on change so it flashes when it updates. */
+function HeaderText({ lv }: { lv?: RunUpdate }) {
+  if (lv?.phase !== 'open' || lv.headerText === undefined) return <span className="muted small">—</span>
+  if (lv.headerText === null) return <span className="muted small" title="No <h1 id=&quot;headertext&quot;> on this page (checked every 30s)">Not on page</span>
+  return <span key={lv.headerText} className="tg-header-text" title={`${lv.headerText}\n\nChecked every 30 seconds`}>{lv.headerText || <span className="muted">(empty)</span>}</span>
 }
 
 function PageInfo({ t, lv }: { t: Task; lv?: RunUpdate }) {

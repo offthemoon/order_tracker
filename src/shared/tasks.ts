@@ -16,6 +16,8 @@ export interface Task {
   quantity: number
   /** Account email the task uses. */
   account: string
+  /** The saved proxy list (Proxies section) this task takes its own proxy from. '' = none chosen yet. */
+  proxyListId: string
   status: TaskStatus
   createdAt: string
 }
@@ -40,7 +42,7 @@ export interface TaskGroup {
 }
 
 /** The fields a user fills in when creating tasks. */
-export type TaskFields = Pick<Task, 'store' | 'product' | 'url' | 'size' | 'quantity' | 'account'>
+export type TaskFields = Pick<Task, 'store' | 'product' | 'url' | 'size' | 'quantity' | 'account' | 'proxyListId'>
 
 /** Stores a task can target, shown as a list when creating or editing tasks. Add entries here. */
 export const TASK_STORES: string[] = ['Store 1 Test']
@@ -49,7 +51,7 @@ export const TASK_STORES: string[] = ['Store 1 Test']
 export const storeOptions = (current?: string) =>
   current !== undefined && !TASK_STORES.includes(current) ? [current, ...TASK_STORES] : TASK_STORES
 
-export const EMPTY_FIELDS: TaskFields = { store: TASK_STORES[0], product: '', url: '', size: '', quantity: 1, account: '' }
+export const EMPTY_FIELDS: TaskFields = { store: TASK_STORES[0], product: '', url: '', size: '', quantity: 1, account: '', proxyListId: '' }
 
 export const newId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4)
 
@@ -68,6 +70,7 @@ export function makeTask(fields: Partial<TaskFields> = {}, now = new Date()): Ta
     size: str(fields.size, 40),
     quantity: qty(fields.quantity ?? 1),
     account: str(fields.account),
+    proxyListId: str(fields.proxyListId, 40),
     status: 'idle',
     createdAt: now.toISOString()
   }
@@ -129,6 +132,7 @@ export function sanitizeGroups(raw: unknown): TaskGroup[] {
         size: str(y.size, 40),
         quantity: qty(y.quantity),
         account: str(y.account),
+        proxyListId: str(y.proxyListId, 40),
         status: TASK_STATUSES.includes(y.status as TaskStatus) ? (y.status as TaskStatus) : 'idle',
         createdAt: typeof y.createdAt === 'string' ? y.createdAt : new Date().toISOString()
       })
@@ -161,6 +165,8 @@ export interface RunUpdate {
   error?: string
   /** The proxy this task connects through (host:port), if any. */
   proxy?: string
+  /** Text of the page's <h1 id="headertext">, re-read every 30s. null = not on the page. */
+  headerText?: string | null
   at: string
 }
 
@@ -169,14 +175,59 @@ export const PHASE_STATUS: Record<RunPhase, TaskStatus> = {
   queued: 'running', loading: 'running', open: 'running', error: 'failed', stopped: 'idle'
 }
 
-// ---- Proxies (a list; each task in a group gets its own, see proxyForIndex) ----
+// ---- Proxies (saved lists; each task picks a list and gets its own proxy from it, see proxyRanks) ----
 
 /** What the renderer sees of one proxy. The password never leaves the main process. */
 export interface ProxyPublic {
+  id: string
   /** Empty = no proxy. Normalized, e.g. http://host:8080 */
   server: string
   username: string
   hasPassword: boolean
+}
+
+/** A saved proxy list from the Proxies section, as the renderer sees it. */
+export interface ProxyListPublic {
+  id: string
+  name: string
+  createdAt: string
+  proxies: ProxyPublic[]
+}
+
+export const MAX_PROXY_LISTS = 100
+
+/** Renderer → main when starting a task. `rank` comes from proxyRanks and picks the task's own proxy. */
+export interface StartTaskJob {
+  taskId: string
+  url: string
+  proxyListId: string
+  rank: number
+}
+
+/** Changes to the saved proxy lists, sent renderer → main (passwords only travel this way). */
+export type ProxyListAction =
+  | { kind: 'create'; name: string }
+  | { kind: 'rename'; listId: string; name: string }
+  | { kind: 'delete'; listId: string }
+  /** Paste: one proxy per line, appended; duplicates of saved ones are skipped. */
+  | { kind: 'add'; listId: string; text: string }
+  | { kind: 'remove'; listId: string; proxyIds: string[] }
+
+/**
+ * Which proxy of its list each task uses: the 1st task in the group on list X gets
+ * proxy 1 of X, the 2nd gets proxy 2, … (wrapping when the list is shorter).
+ * Returns each task's position among the group's tasks on the same list.
+ */
+export function proxyRanks(g: Pick<TaskGroup, 'tasks'>): Map<string, number> {
+  const seen = new Map<string, number>()
+  const out = new Map<string, number>()
+  for (const t of g.tasks) {
+    if (!t.proxyListId) continue
+    const n = seen.get(t.proxyListId) ?? 0
+    out.set(t.id, n)
+    seen.set(t.proxyListId, n + 1)
+  }
+  return out
 }
 
 const PROXY_SCHEMES = ['http:', 'https:', 'socks4:', 'socks5:']

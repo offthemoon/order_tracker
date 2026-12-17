@@ -114,6 +114,49 @@ test('proxy list: one per line, each task gets its own by position', async () =>
   assert.ok('error' in parseProxyList('socks5://h:1080:me:pw'))
 })
 
+test('proxy lists: tasks keep their list, and each gets its own proxy from it', async () => {
+  const { addTasks, makeGroup, proxyRanks, proxyForIndex, sanitizeGroups } = await import('../src/shared/tasks')
+  let g = addTasks(makeGroup('drop'), { proxyListId: 'A' }, 3).group
+  g = addTasks(g, { proxyListId: 'B' }, 2).group
+  g = addTasks(g, { proxyListId: 'A' }, 1).group
+  g = addTasks(g, {}, 1).group // older task with no list
+  const ranks = proxyRanks(g)
+  // A: tasks 1, 2, 3, 6 → ranks 0-3. B: tasks 4, 5 → ranks 0-1. No list → none.
+  assert.deepEqual(g.tasks.map(t => ranks.get(t.id)), [0, 1, 2, 0, 1, 3, undefined])
+  // With 2 proxies on A, the 3rd task on A wraps back to proxy 1.
+  assert.equal(proxyForIndex(['p1', 'p2'], ranks.get(g.tasks[2].id)!), 'p1')
+  // Saved and loaded again: the list stays; groups saved before lists existed get ''.
+  assert.equal(sanitizeGroups([g])[0].tasks[0].proxyListId, 'A')
+  assert.equal(sanitizeGroups([{ name: 'old', tasks: [{ id: 'x', url: 'http://a.b' }] }])[0].tasks[0].proxyListId, '')
+})
+
+test('runner: a task that cannot start is reported, a running one is left alone', async () => {
+  const { TaskRunner } = await import('../src/main/runner')
+  const updates: { taskId: string; phase: string; error?: string }[] = []
+  const runner = new TaskRunner(u => updates.push(u), { channels: [], maxConcurrentLoads: 0 })
+  runner.start([{ taskId: 'a', url: 'http://a.example' }])
+  runner.fail('a', 'nope')
+  runner.fail('b', 'Its proxy list is empty.')
+  assert.deepEqual(updates.map(u => [u.taskId, u.phase]), [['a', 'queued'], ['b', 'error']])
+  await runner.shutdown()
+})
+
+test('watched header text: collapsed, missing, or unreadable', async () => {
+  const { readWatchedText, DEFAULT_RUNNER_OPTIONS } = await import('../src/main/runner')
+  assert.equal(DEFAULT_RUNNER_OPTIONS.watchSelector, '#headertext')
+  assert.equal(DEFAULT_RUNNER_OPTIONS.watchIntervalMs, 30_000)
+  const fakePage = (count: number, text: string | Error) => ({
+    locator: () => ({ first: () => ({
+      count: async () => count,
+      evaluate: async () => { if (text instanceof Error) throw text; return text }
+    }) })
+  }) as unknown as import('playwright-core').Page
+  assert.equal(await readWatchedText(fakePage(1, '  You are\n in line:  42 \t'), '#headertext'), 'You are in line: 42')
+  assert.equal(await readWatchedText(fakePage(0, ''), '#headertext'), null)
+  assert.equal(await readWatchedText(fakePage(1, new Error('navigating')), '#headertext'), undefined)
+  assert.equal((await readWatchedText(fakePage(1, 'x'.repeat(500)), '#headertext'))!.length, 300)
+})
+
 test('runner: each task loads through its own proxy', async () => {
   const { TaskRunner } = await import('../src/main/runner')
   const updates: { taskId: string; phase: string; proxy?: string }[] = []

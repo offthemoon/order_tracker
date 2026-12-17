@@ -3,10 +3,11 @@ import type { Order, OrderStatus, PublicAccount, SyncProgress } from '@shared/ty
 import Accounts from './components/Accounts'
 import Dashboard from './components/Dashboard'
 import FindMissing from './components/FindMissing'
+import Proxies from './components/Proxies'
 import Tasks from './components/Tasks'
 import logo from './assets/summit.svg'
 
-type View = 'loading' | 'accounts' | 'dashboard' | 'find' | 'tasks'
+type View = 'loading' | 'accounts' | 'dashboard' | 'find' | 'tasks' | 'proxies'
 
 export default function App() {
   const [view, setView] = useState<View>('loading')
@@ -63,10 +64,11 @@ export default function App() {
       <header>
         <div className="brand-nav">
           <div className="brand"><img className="logo" src={logo} alt="" /> Summit Order Tracking</div>
-          {(view === 'dashboard' || view === 'tasks') && (
+          {(view === 'dashboard' || view === 'tasks' || view === 'proxies') && (
             <nav className="mainnav" aria-label="Sections">
               <button className={view === 'dashboard' ? 'on' : ''} aria-current={view === 'dashboard' ? 'page' : undefined} onClick={() => setView('dashboard')}>Orders</button>
               <button className={view === 'tasks' ? 'on' : ''} aria-current={view === 'tasks' ? 'page' : undefined} onClick={() => setView('tasks')}>Tasks</button>
+              <button className={view === 'proxies' ? 'on' : ''} aria-current={view === 'proxies' ? 'page' : undefined} onClick={() => setView('proxies')}>Proxies</button>
             </nav>
           )}
         </div>
@@ -88,7 +90,9 @@ export default function App() {
       )}
 
       {view === 'tasks' ? (
-        <Tasks accounts={accounts} />
+        <Tasks accounts={accounts} onOpenProxies={() => setView('proxies')} />
+      ) : view === 'proxies' ? (
+        <Proxies />
       ) : view === 'find' ? (
         <FindMissing
           onAccountsChange={setAccounts}

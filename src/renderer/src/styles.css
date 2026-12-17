@@ -296,11 +296,18 @@ select.cell.store option { color: var(--text); }
 .tg-bulk { grid-auto-flow: row dense; }
 .tg-bulk .tg-link-field { grid-column: 2 / -1; }
 .icon-btn.show.on { color: #0f1115; background: #c9b8ff; border-color: #c9b8ff; }
-.proxy-btn { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.proxy-btn.on { color: #3ecf8e; border-color: #3ecf8e55; }
 .modal .check { flex-direction: row; align-items: center; gap: 8px; }
 .proxy-list-label { display: flex; flex-direction: column; gap: 6px; }
 .proxy-list-label textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; outline: none; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: inherit; }
 .proxy-list-label textarea:focus { border-color: var(--primary); }
-.proxy-saved ol { margin: 6px 0 0; padding-left: 22px; max-height: 120px; overflow: auto; font-family: ui-monospace, Menlo, Consolas, monospace; }
 .tg-via { flex-shrink: 0; white-space: nowrap; }
+/* Proxies section and the proxy list picker on tasks */
+.proxy-add { display: flex; flex-direction: column; gap: 10px; padding: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.proxy-field-empty { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.tg-proxy { display: inline-flex; flex-direction: column; max-width: 180px; line-height: 1.3; }
+.tg-proxy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Watched header text (read from the hidden page every 30s) */
+.tg-header { max-width: 260px; }
+.tg-header-text { display: inline-block; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; border-radius: 4px; padding: 1px 4px; animation: tg-header-flash 1.6s ease-out; }
+@keyframes tg-header-flash { from { background: #7c8cff40; } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .tg-header-text { animation: none; } }

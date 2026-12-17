@@ -29,6 +29,10 @@ export interface RunnerOptions {
   channels: string[]
   /** Use this browser binary instead (tests, or a custom install). */
   executablePath?: string
+  /** Element whose text is shown in the task's row, read without showing the page. */
+  watchSelector: string
+  /** How often that text is read again while the task is open. */
+  watchIntervalMs: number
 }
 
 export const DEFAULT_RUNNER_OPTIONS: RunnerOptions = {
@@ -36,7 +40,25 @@ export const DEFAULT_RUNNER_OPTIONS: RunnerOptions = {
   maxOpen: 100,
   blockHeavyAssets: true,
   timeoutMs: 45_000,
-  channels: ['msedge', 'chrome']
+  channels: ['msedge', 'chrome'],
+  watchSelector: '#headertext',
+  watchIntervalMs: 30_000
+}
+
+/**
+ * Text of the watched element, whitespace collapsed. null = not on the page;
+ * undefined = couldn't read it right now (e.g. mid-navigation), so keep the last value.
+ * Reads the live page: no reload, so a queue or waiting-room page keeps its place.
+ */
+export async function readWatchedText(page: Page, selector: string): Promise<string | null | undefined> {
+  try {
+    const el = page.locator(selector).first()
+    if (!(await el.count())) return null
+    const text = await el.evaluate(n => (n as HTMLElement).innerText || n.textContent || '', undefined, { timeout: 2000 })
+    return text.replace(/\s+/g, ' ').trim().slice(0, 300)
+  } catch {
+    return undefined
+  }
 }
 
 /** Proxy for the hidden browser (Playwright's built-in proxy support). */
@@ -83,6 +105,9 @@ export class TaskRunner {
   private open = new Map<string, Slot>()
   /** Bumped when a task is stopped, so a load that finishes afterwards is thrown away. */
   private gen = new Map<string, number>()
+  /** Re-read timers for open tasks' watched text, and the last text sent for each. */
+  private watchers = new Map<string, ReturnType<typeof setInterval>>()
+  private watched = new Map<string, string | null>()
 
   constructor(private onUpdate: (u: RunUpdate) => void, opts: Partial<RunnerOptions> = {}) {
     this.opts = { ...DEFAULT_RUNNER_OPTIONS, ...opts }
@@ -90,6 +115,11 @@ export class TaskRunner {
 
   private emit(u: Omit<RunUpdate, 'at'>): void {
     this.onUpdate({ ...u, at: new Date().toISOString() })
+  }
+
+  /** Report a task that can't start (e.g. no usable proxy) without touching one that is running. */
+  fail(taskId: string, error: string): void {
+    if (!this.isActive(taskId)) this.emit({ taskId, phase: 'error', error })
   }
 
   /** Tasks queued, loading or open. */
@@ -127,6 +157,7 @@ export class TaskRunner {
       const slot = this.open.get(id)
       this.open.delete(id)
       this.loading.delete(id)
+      this.unwatch(id)
       if (slot) await slot.context.close().catch(() => {})
       if (slot || wasQueued) this.emit({ taskId: id, phase: 'stopped' })
     }
@@ -138,6 +169,7 @@ export class TaskRunner {
     this.queue = []
     const ids = [...this.open.keys(), ...this.loading]
     for (const id of ids) this.gen.set(id, (this.gen.get(id) ?? 0) + 1)
+    for (const id of [...this.watchers.keys()]) this.unwatch(id)
     this.open.clear()
     this.loading.clear()
     await this.browser?.close().catch(() => {})
@@ -189,7 +221,10 @@ export class TaskRunner {
   private onBrowserGone(b: Browser): void {
     if (this.browser !== b) return
     this.browser = null
-    for (const id of this.open.keys()) this.emit({ taskId: id, phase: 'error', error: 'The hidden browser closed.' })
+    for (const id of this.open.keys()) {
+      this.unwatch(id)
+      this.emit({ taskId: id, phase: 'error', error: 'The hidden browser closed.' })
+    }
     this.open.clear()
   }
 
@@ -212,13 +247,19 @@ export class TaskRunner {
       if (!current()) { await context.close().catch(() => {}); return }
       this.open.set(job.taskId, { context, page, proxy })
       const info = async () => ({ title: await page.title().catch(() => ''), url: page.url(), ...via })
-      this.emit({ taskId: job.taskId, phase: 'open', httpStatus: resp?.status(), ...(await info()) })
+      const first = await readWatchedText(page, this.opts.watchSelector)
+      this.watched.set(job.taskId, first ?? null)
+      this.emit({ taskId: job.taskId, phase: 'open', httpStatus: resp?.status(), ...(await info()), headerText: first ?? null })
+      this.watch(job.taskId, page)
       // Keep the row current if the page navigates or finishes loading later.
       page.on('load', async () => {
-        if (this.open.get(job.taskId)?.page === page) this.emit({ taskId: job.taskId, phase: 'open', ...(await info()) })
+        if (this.open.get(job.taskId)?.page !== page) return
+        this.emit({ taskId: job.taskId, phase: 'open', ...(await info()) })
+        void this.check(job.taskId, page)
       })
       page.on('crash', () => {
         if (this.open.get(job.taskId)?.page !== page) return
+        this.unwatch(job.taskId)
         this.open.delete(job.taskId)
         this.emit({ taskId: job.taskId, phase: 'error', error: 'The page crashed.' })
       })
@@ -230,6 +271,29 @@ export class TaskRunner {
       this.pump()
       await this.closeIfIdle()
     }
+  }
+
+  /** Re-read the watched text every watchIntervalMs while the task stays open. */
+  private watch(taskId: string, page: Page): void {
+    this.unwatch(taskId)
+    this.watchers.set(taskId, setInterval(() => void this.check(taskId, page), this.opts.watchIntervalMs))
+  }
+
+  private unwatch(taskId: string): void {
+    const t = this.watchers.get(taskId)
+    if (t) clearInterval(t)
+    this.watchers.delete(taskId)
+    this.watched.delete(taskId)
+  }
+
+  /** Read the watched text now; tell the UI only when it changed. */
+  private async check(taskId: string, page: Page): Promise<void> {
+    if (this.open.get(taskId)?.page !== page) return this.unwatch(taskId)
+    const text = await readWatchedText(page, this.opts.watchSelector)
+    if (text === undefined || this.open.get(taskId)?.page !== page) return
+    if (this.watched.get(taskId) === text) return
+    this.watched.set(taskId, text)
+    this.emit({ taskId, phase: 'open', headerText: text })
   }
 
   /** Free the browser's memory when nothing is running. */

@@ -5,7 +5,7 @@ import * as store from './store'
 import { diagnose, syncAll, testConnection } from './imap'
 import { removeAccount, setStatuses } from './parser'
 import { TaskRunner, type StartJob } from './runner'
-import { PHASE_STATUS, proxyForIndex, type RunUpdate } from '../shared/tasks'
+import { PHASE_STATUS, proxyForIndex, type ProxyListAction, type RunUpdate, type StartTaskJob } from '../shared/tasks'
 
 // saved passwords don't change. What people see comes from productName.
 app.setName('order-tracker')
@@ -128,9 +128,9 @@ const runner = new TaskRunner((u: RunUpdate) => {
   void store.setTaskStatus(u.taskId, PHASE_STATUS[u.phase]).catch(() => {})
 }, { executablePath: process.env.SUMMIT_BROWSER_PATH || undefined })
 const taskWindows = new Map<string, BrowserWindow>()
-ipcMain.handle('proxy:get', () => store.getProxies())
-// A new list applies to tasks started after saving; open tasks keep theirs until stopped.
-ipcMain.handle('proxy:save', (_e, text: string) => store.saveProxies(typeof text === 'string' ? text : ''))
+ipcMain.handle('proxyLists:get', () => store.getProxyLists())
+// Changes apply to tasks started afterwards; open tasks keep their proxy until stopped.
+ipcMain.handle('proxyLists:action', (_e, a: ProxyListAction) => store.proxyListAction(a))
 let quitting = false
 
 /** Stop = really close the task's window and wipe its session. */
@@ -144,15 +144,25 @@ async function destroyTaskWindow(taskId: string): Promise<void> {
   }
 }
 
-ipcMain.handle('tasks:start', async (_e, jobs: { taskId: string; url: string; index: number }[]) => {
+ipcMain.handle('tasks:start', async (_e, jobs: StartTaskJob[]) => {
   if (!Array.isArray(jobs)) return
-  // Each task gets its own proxy: the one at its position in its group (task 1 → proxy 1, …).
-  // The renderer sends the position: its list can be newer than the saved one.
-  const proxies = await store.getProxiesFull().catch(() => [])
-  runner.start(jobs
-    .filter(j => j && typeof j.taskId === 'string' && typeof j.url === 'string')
-    .slice(0, 500)
-    .map((j): StartJob => ({ taskId: j.taskId, url: j.url, proxy: proxyForIndex(proxies, Number.isInteger(j.index) ? j.index : -1) })))
+  // Each task uses its chosen proxy list and gets its own proxy from it: `rank` is its
+  // position among the group's tasks on that list (see proxyRanks). The renderer sends
+  // it because its task list can be newer than the saved one.
+  const lists = new Map<string, Awaited<ReturnType<typeof store.getProxyListFull>>>()
+  const ready: StartJob[] = []
+  for (const j of jobs.slice(0, 500)) {
+    if (!j || typeof j.taskId !== 'string' || typeof j.url !== 'string') continue
+    const listId = typeof j.proxyListId === 'string' ? j.proxyListId : ''
+    if (!listId) { runner.fail(j.taskId, 'No proxy list chosen. Edit the task to pick one.'); continue }
+    if (!lists.has(listId)) lists.set(listId, await store.getProxyListFull(listId).catch(() => null))
+    const proxies = lists.get(listId)
+    if (!proxies) { runner.fail(j.taskId, 'Its proxy list was deleted. Edit the task to pick another.'); continue }
+    const proxy = proxyForIndex(proxies, Number.isInteger(j.rank) ? j.rank : 0)
+    if (!proxy) { runner.fail(j.taskId, 'Its proxy list is empty. Add proxies in the Proxies section.'); continue }
+    ready.push({ taskId: j.taskId, url: j.url, proxy })
+  }
+  runner.start(ready)
 })
 ipcMain.handle('tasks:stop', async (_e, ids: string[]) => {
   if (!Array.isArray(ids)) return
