@@ -296,3 +296,6 @@ select.cell.store option { color: var(--text); }
 .tg-bulk { grid-auto-flow: row dense; }
 .tg-bulk .tg-link-field { grid-column: 2 / -1; }
 .icon-btn.show.on { color: #0f1115; background: #c9b8ff; border-color: #c9b8ff; }
+.proxy-btn { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proxy-btn.on { color: #3ecf8e; border-color: #3ecf8e55; }
+.modal .check { flex-direction: row; align-items: center; gap: 8px; }

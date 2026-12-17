@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PublicAccount } from '@shared/types'
 import {
-  EMPTY_FIELDS, MAX_TASKS_PER_GROUP, PHASE_STATUS, TASK_GROUP_TYPES, TASK_STATUSES, addTasks, storeOptions, duplicateTasks, groupTypeLabel, makeGroup, roomLeft,
-  type RunUpdate, type Task, type TaskFields, type TaskGroup, type TaskGroupType, type TaskStatus
+  EMPTY_FIELDS, MAX_TASKS_PER_GROUP, NO_PROXY, PHASE_STATUS, parseProxyServer, proxyAuthProblem, splitProxyLine, TASK_GROUP_TYPES, TASK_STATUSES, addTasks, storeOptions, duplicateTasks, groupTypeLabel, makeGroup, roomLeft,
+  type ProxyPublic, type RunUpdate, type Task, type TaskFields, type TaskGroup, type TaskGroupType, type TaskStatus
 } from '@shared/tasks'
 
 export const TASK_STATUS_META: Record<TaskStatus, { label: string; color: string }> = {
@@ -60,9 +60,12 @@ export default function Tasks({ accounts }: Props) {
   const saveTimer = useRef<number | null>(null)
   const pending = useRef<TaskGroup[] | null>(null)
   const [, setTick] = useState(0)
+  const [proxy, setProxy] = useState<ProxyPublic>(NO_PROXY)
+  const [proxyOpen, setProxyOpen] = useState(false)
 
   useEffect(() => {
     window.api.getTaskGroups().then(setGroups)
+    window.api.getProxy?.().then(setProxy).catch(() => {})
     // The main process saves run statuses; mirror them here so a later save doesn't undo them.
     const onUpdate = (u: RunUpdate) => {
       if (!u.at) { setTick(n => n + 1); return } // window shown/hidden only
@@ -317,6 +320,10 @@ export default function Tasks({ accounts }: Props) {
                 </div>
               </div>
               <div className="tg-actions">
+                <button className={`ghost proxy-btn ${proxy.server ? 'on' : ''}`} onClick={() => setProxyOpen(true)}
+                  title={proxy.server ? `Tasks connect through ${proxy.server}` : 'Tasks connect directly (no proxy)'}>
+                  {proxy.server ? `Proxy: ${proxy.server.replace(/^\w+:\/\//, '')}` : 'Proxy: off'}
+                </button>
                 <button className="ghost" onClick={() => start(group.tasks)} disabled={!group.tasks.length}>Start all</button>
                 <button className="ghost" onClick={() => stop(group.tasks)} disabled={!group.tasks.some(t => isLive(t.id) || t.status === 'running')}>Stop all</button>
                 <button className="ghost" onClick={addOne} disabled={full}>+ Add task</button>
@@ -436,6 +443,12 @@ export default function Tasks({ accounts }: Props) {
         )}
       </section>
 
+      {proxyOpen && (
+        <ProxyDialog current={proxy} anyRunning={live.size > 0 && [...live.keys()].some(isLive)}
+          onClose={() => setProxyOpen(false)}
+          onSaved={p => { setProxy(p); setProxyOpen(false); setNotice(p.server ? `Proxy saved. Tasks you start from now on connect through ${p.server}.` : 'Proxy turned off. Tasks you start from now on connect directly.') }} />
+      )}
+
       {editing && (
         <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setEditing(null) }}>
           <form className="modal" role="dialog" aria-modal="true" aria-label="Edit task"
@@ -470,6 +483,78 @@ export default function Tasks({ accounts }: Props) {
           </form>
         </div>
       )}
+    </div>
+  )
+}
+
+function ProxyDialog({ current, anyRunning, onClose, onSaved }: {
+  current: ProxyPublic; anyRunning: boolean; onClose: () => void; onSaved: (p: ProxyPublic) => void
+}) {
+  const [server, setServer] = useState(current.server)
+  const [username, setUsername] = useState(current.username)
+  const [password, setPassword] = useState('')
+  const [clearPassword, setClearPassword] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  /** host:port:user:pass → fill the three fields. Returns the values to use. */
+  const applySplit = () => {
+    const sp = splitProxyLine(server)
+    if (!sp) return { server, username, password }
+    setServer(sp.server); setUsername(sp.username); setPassword(sp.password); setClearPassword(false)
+    return sp
+  }
+
+  const save = async (off = false) => {
+    setError(null)
+    const v = off ? { server: '', username: '', password: '' } : applySplit()
+    if (!off) {
+      const parsed = parseProxyServer(v.server)
+      if ('error' in parsed) return setError(parsed.error)
+      const problem = proxyAuthProblem(parsed.server, v.username)
+      if (problem) return setError(problem)
+    }
+    setBusy(true)
+    try {
+      onSaved(await window.api.saveProxy(off ? { server: '', username: '' } : { server: v.server, username: v.username, password: v.password || undefined, clearPassword }))
+    } catch (e) {
+      setError((e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
+      <form className="modal" role="dialog" aria-modal="true" aria-label="Proxy"
+        onSubmit={e => { e.preventDefault(); void save() }} onKeyDown={e => e.key === 'Escape' && onClose()}>
+        <h2>Proxy</h2>
+        <p className="muted small">One proxy for every task's hidden browser and its Show window. Leave the address empty to connect directly.</p>
+        <div className="modal-grid">
+          <label className="span2">Address
+            <input autoFocus value={server} placeholder="host:port  (or host:port:username:password)" spellCheck={false}
+              onChange={e => setServer(e.target.value)} onBlur={applySplit} />
+          </label>
+          <label>Username<input value={username} placeholder="optional" autoComplete="off" spellCheck={false} onChange={e => setUsername(e.target.value)} /></label>
+          <label>Password
+            <input type="password" value={password} autoComplete="new-password" disabled={!username.trim()}
+              placeholder={current.hasPassword && !clearPassword && username.trim() ? 'saved (leave blank to keep)' : 'optional'}
+              onChange={e => { setPassword(e.target.value); setClearPassword(false) }} />
+          </label>
+          {current.hasPassword && username.trim() && !password && (
+            <label className="span2 check"><input type="checkbox" checked={clearPassword} onChange={e => setClearPassword(e.target.checked)} /> Remove saved password</label>
+          )}
+        </div>
+        {anyRunning && <p className="muted small">Tasks already running keep their current connection until you stop them.</p>}
+        {error && <p className="warn small" role="alert">{error}</p>}
+        <div className="row-between">
+          <button type="button" className="ghost danger-text" onClick={() => void save(true)} disabled={busy || !current.server}>Turn off</button>
+          <span className="row-end">
+            <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+            <button type="submit" className="primary" disabled={busy}>Save</button>
+          </span>
+        </div>
+      </form>
     </div>
   )
 }

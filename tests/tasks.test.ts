@@ -78,3 +78,32 @@ test('task link: kept, trimmed, defaults to empty; phases map to statuses', () =
   assert.equal(PHASE_STATUS.error, 'failed')
   assert.equal(PHASE_STATUS.stopped, 'idle')
 })
+
+test('proxy address: normalized and validated', async () => {
+  const { parseProxyServer, proxyAuthProblem } = await import('../src/shared/tasks')
+  assert.deepEqual(parseProxyServer(''), { server: '' })
+  assert.deepEqual(parseProxyServer(' 10.0.0.5:8080 '), { server: 'http://10.0.0.5:8080' })
+  assert.deepEqual(parseProxyServer('HTTP://Proxy.Example.com:3128/'), { server: 'http://proxy.example.com:3128' })
+  assert.deepEqual(parseProxyServer('socks5://127.0.0.1:1080'), { server: 'socks5://127.0.0.1:1080' })
+  assert.deepEqual(parseProxyServer('https://p.example.com:443'), { server: 'https://p.example.com:443' })
+  assert.deepEqual(parseProxyServer('http://p.example.com:80'), { server: 'http://p.example.com:80' })
+  assert.deepEqual(parseProxyServer('[::1]:8888'), { server: 'http://[::1]:8888' })
+  for (const bad of ['ftp://x:21', 'http://user:pw@x:80', 'x.example.com', 'http://x:80/path', 'not a proxy::', 'h:0', 'h:99999']) {
+    assert.ok('error' in parseProxyServer(bad), bad)
+  }
+  assert.ok(proxyAuthProblem('socks5://h:1', 'me'))
+  assert.equal(proxyAuthProblem('socks5://h:1', ''), null)
+  assert.equal(proxyAuthProblem('http://h:1', 'me'), null)
+})
+
+test('proxy: provider format host:port:user:pass and clear errors', async () => {
+  const { parseProxyServer, splitProxyLine } = await import('../src/shared/tasks')
+  assert.deepEqual(splitProxyLine('12.34.56.78:8000:userName:PassWord'), { server: 'http://12.34.56.78:8000', username: 'userName', password: 'PassWord' })
+  assert.deepEqual(splitProxyLine('proxy.example.com:3128:me:pa:ss'), { server: 'http://proxy.example.com:3128', username: 'me', password: 'pa:ss' })
+  assert.equal(splitProxyLine('12.34.56.78:8000'), null)
+  assert.equal(splitProxyLine('12.34.56:wordsWords'), null)
+  const e1 = parseProxyServer('12.34.56:wordsWordsChars')
+  assert.ok('error' in e1 && /port number/.test(e1.error))
+  const e2 = parseProxyServer('12.34.56.78:8000:me:pw')
+  assert.ok('error' in e2 && /host:port:username:password/.test(e2.error))
+})

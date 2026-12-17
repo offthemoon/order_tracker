@@ -166,3 +166,69 @@ export interface RunUpdate {
 export const PHASE_STATUS: Record<RunPhase, TaskStatus> = {
   queued: 'running', loading: 'running', open: 'running', error: 'failed', stopped: 'idle'
 }
+
+// ---- Proxy (one for the whole hidden browser) ----
+
+/** What the renderer sees. The password never leaves the main process. */
+export interface ProxyPublic {
+  /** Empty = no proxy. Normalized, e.g. http://host:8080 */
+  server: string
+  username: string
+  hasPassword: boolean
+}
+
+/** Sent renderer → main to save. Empty password keeps the saved one unless clearPassword. */
+export interface ProxyInput {
+  server: string
+  username: string
+  password?: string
+  clearPassword?: boolean
+}
+
+export const NO_PROXY: ProxyPublic = { server: '', username: '', hasPassword: false }
+
+const PROXY_SCHEMES = ['http:', 'https:', 'socks4:', 'socks5:']
+
+/**
+ * Checks and normalizes a proxy address. Accepts "host:port" (taken as http) or
+ * "scheme://host:port". Returns the normalized server or an error message.
+ * Credentials go in the username/password fields, not in the address.
+ */
+export function parseProxyServer(raw: string): { server: string } | { error: string } {
+  const text = raw.trim()
+  if (!text) return { server: '' }
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`
+  // Give a specific hint when the part after the host isn't a port number.
+  const afterHost = /^[a-z][a-z0-9+.-]*:\/\/(?:\[[^\]]*\]|[^/:?#]*)(:[^/?#]*)?/i.exec(withScheme)?.[1]
+  if (afterHost && !/^:\d+$/.test(afterHost)) {
+    return { error: afterHost.slice(1).includes(':')
+      ? 'That looks like host:port:username:password. Paste it again and the fields fill in, or split it yourself.'
+      : 'The part after the colon must be the port number, e.g. host:8080. Usernames and passwords go in their own fields.' }
+  }
+  let u: URL
+  try { u = new URL(withScheme) } catch { return { error: 'Enter the proxy as host:port or http://host:port.' } }
+  if (!PROXY_SCHEMES.includes(u.protocol)) return { error: 'Proxy must start with http://, https://, socks4:// or socks5://.' }
+  if (u.username || u.password) return { error: 'Put the username and password in their own fields, not in the address.' }
+  if (!u.hostname) return { error: 'The proxy address needs a host.' }
+  // URL drops a port that matches the scheme's default (http :80), so read it from the text.
+  const port = /^[a-z][a-z0-9+.-]*:\/\/(?:\[[^\]]*\]|[^/:?#]*):(\d+)/i.exec(withScheme)?.[1]
+  if (!port || Number(port) < 1 || Number(port) > 65535) return { error: 'The proxy address needs a port, e.g. host:8080.' }
+  if ((u.pathname && u.pathname !== '/') || u.search || u.hash) return { error: 'The proxy address should be just host:port.' }
+  return { server: `${u.protocol}//${u.hostname}:${Number(port)}` }
+}
+
+/** Chromium can't send a username/password to SOCKS proxies. */
+export function proxyAuthProblem(server: string, username: string): string | null {
+  return server.startsWith('socks') && username.trim() ? 'SOCKS proxies with a username and password are not supported by the browser. Use an HTTP proxy, or one without login.' : null
+}
+
+/**
+ * Many proxy providers hand out "host:port:username:password". Splits that into the
+ * three fields. Returns null for anything else. (Passwords may contain ':'.)
+ */
+export function splitProxyLine(raw: string): { server: string; username: string; password: string } | null {
+  const m = /^((?:[a-z][a-z0-9+.-]*:\/\/)?[^\s:/@]+):(\d{1,5}):([^\s:]+):(\S+)$/i.exec(raw.trim())
+  if (!m) return null
+  const parsed = parseProxyServer(`${m[1]}:${m[2]}`)
+  return 'error' in parsed ? null : { server: parsed.server, username: m[3], password: m[4] }
+}

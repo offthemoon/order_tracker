@@ -34,12 +34,31 @@ export const DEFAULT_RUNNER_OPTIONS: RunnerOptions = {
   channels: ['msedge', 'chrome']
 }
 
+/** Proxy for the hidden browser (Playwright's built-in proxy support). */
+export interface RunnerProxy {
+  server: string
+  username?: string
+  password?: string
+}
+
 interface Slot {
   context: BrowserContext
   page: Page
+  /** The proxy this task loaded through, so Show can use the same one. */
+  proxy: RunnerProxy | null
 }
 
 const HEAVY = new Set(['image', 'media', 'font'])
+
+/** First line of a Playwright error, with plain words for common proxy failures. */
+export function friendlyError(message: string, viaProxy: boolean): string {
+  const first = message.split('\n')[0]
+  if (!viaProxy) return first
+  if (/ERR_PROXY_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED/.test(first)) return 'Couldn\'t reach the proxy. Check its address and port.'
+  if (/ERR_PROXY_AUTH|ERR_TUNNEL_CONNECTION_FAILED|ERR_HTTP_RESPONSE_CODE_FAILURE|407/.test(first)) return 'The proxy refused the connection (wrong username/password, or it blocked this site).'
+  if (/ERR_NAME_NOT_RESOLVED/.test(first)) return 'The proxy or site address couldn\'t be found.'
+  return first
+}
 
 export function validLink(raw: string): string | null {
   try {
@@ -59,6 +78,7 @@ export class TaskRunner {
   private open = new Map<string, Slot>()
   /** Bumped when a task is stopped, so a load that finishes afterwards is thrown away. */
   private gen = new Map<string, number>()
+  private proxy: RunnerProxy | null = null
 
   constructor(private onUpdate: (u: RunUpdate) => void, opts: Partial<RunnerOptions> = {}) {
     this.opts = { ...DEFAULT_RUNNER_OPTIONS, ...opts }
@@ -66,6 +86,14 @@ export class TaskRunner {
 
   private emit(u: Omit<RunUpdate, 'at'>): void {
     this.onUpdate({ ...u, at: new Date().toISOString() })
+  }
+
+  /**
+   * Proxy for tasks started from now on (null = direct connection). Tasks already open
+   * keep the proxy they were started with until stopped.
+   */
+  setProxy(p: RunnerProxy | null): void {
+    this.proxy = p?.server ? { server: p.server, username: p.username || undefined, password: p.password || undefined } : null
   }
 
   /** Tasks queued, loading or open. */
@@ -121,10 +149,10 @@ export class TaskRunner {
   }
 
   /** Cookies and current URL of an open task, for showing it in a visible window. */
-  async snapshot(taskId: string): Promise<{ url: string; cookies: Awaited<ReturnType<BrowserContext['cookies']>> } | null> {
+  async snapshot(taskId: string): Promise<{ url: string; cookies: Awaited<ReturnType<BrowserContext['cookies']>>; proxy: RunnerProxy | null } | null> {
     const slot = this.open.get(taskId)
     if (!slot) return null
-    return { url: slot.page.url(), cookies: await slot.context.cookies() }
+    return { url: slot.page.url(), cookies: await slot.context.cookies(), proxy: slot.proxy }
   }
 
   private pump(): void {
@@ -173,10 +201,11 @@ export class TaskRunner {
     const myGen = this.gen.get(job.taskId) ?? 0
     const current = () => (this.gen.get(job.taskId) ?? 0) === myGen
     let context: BrowserContext | null = null
+    const proxy = this.proxy
     try {
       this.emit({ taskId: job.taskId, phase: 'loading', url: job.url })
       const browser = await this.getBrowser()
-      context = await browser.newContext()
+      context = await browser.newContext(proxy ? { proxy: { ...proxy } } : {})
       if (this.opts.blockHeavyAssets) {
         await context.route('**/*', route =>
           HEAVY.has(route.request().resourceType()) ? route.abort() : route.continue())
@@ -184,7 +213,7 @@ export class TaskRunner {
       const page = await context.newPage()
       const resp = await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: this.opts.timeoutMs })
       if (!current()) { await context.close().catch(() => {}); return }
-      this.open.set(job.taskId, { context, page })
+      this.open.set(job.taskId, { context, page, proxy })
       const info = async () => ({ title: await page.title().catch(() => ''), url: page.url() })
       this.emit({ taskId: job.taskId, phase: 'open', httpStatus: resp?.status(), ...(await info()) })
       // Keep the row current if the page navigates or finishes loading later.
@@ -198,7 +227,7 @@ export class TaskRunner {
       })
     } catch (e) {
       await context?.close().catch(() => {})
-      if (current()) this.emit({ taskId: job.taskId, phase: 'error', error: (e as Error).message.split('\n')[0] })
+      if (current()) this.emit({ taskId: job.taskId, phase: 'error', error: friendlyError((e as Error).message, !!proxy) })
     } finally {
       this.loading.delete(job.taskId)
       this.pump()

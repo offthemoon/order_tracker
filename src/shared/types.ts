@@ -1,4 +1,4 @@
-import type { RunUpdate, TaskGroup } from './tasks'
+import type { ProxyInput, ProxyPublic, RunUpdate, TaskGroup } from './tasks'
 // Shared between main, preload and renderer. No Node/DOM imports here.
 
 export type OrderStatus =
@@ -132,6 +132,9 @@ export interface Api {
   /** Load each task's link in its own hidden browser session. */
   startTasks(jobs: { taskId: string; url: string }[]): Promise<void>
   stopTasks(taskIds: string[]): Promise<void>
+  /** Proxy for the hidden task browser (password is never returned). */
+  getProxy(): Promise<ProxyPublic>
+  saveProxy(p: ProxyInput): Promise<ProxyPublic>
   /** Toggle a running task's visible window. Resolves true if it is now on screen. */
   showTask(taskId: string, label?: string): Promise<boolean>
   onTaskWindow(cb: (s: { taskId: string; visible: boolean }) => void): () => void

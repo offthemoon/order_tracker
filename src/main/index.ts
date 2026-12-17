@@ -5,7 +5,7 @@ import * as store from './store'
 import { diagnose, syncAll, testConnection } from './imap'
 import { removeAccount, setStatuses } from './parser'
 import { TaskRunner, type StartJob } from './runner'
-import { PHASE_STATUS, type RunUpdate } from '../shared/tasks'
+import { PHASE_STATUS, type ProxyInput, type RunUpdate } from '../shared/tasks'
 
 // saved passwords don't change. What people see comes from productName.
 app.setName('order-tracker')
@@ -128,6 +128,15 @@ const runner = new TaskRunner((u: RunUpdate) => {
   void store.setTaskStatus(u.taskId, PHASE_STATUS[u.phase]).catch(() => {})
 }, { executablePath: process.env.SUMMIT_BROWSER_PATH || undefined })
 const taskWindows = new Map<string, BrowserWindow>()
+const loadProxy = async () => runner.setProxy(await store.getProxyFull().catch(() => null))
+
+ipcMain.handle('proxy:get', () => store.getProxy())
+// New setting applies to tasks started after saving; open tasks keep theirs until stopped.
+ipcMain.handle('proxy:save', async (_e, input: ProxyInput) => {
+  const saved = await store.saveProxy(input)
+  await loadProxy()
+  return saved
+})
 let quitting = false
 
 /** Stop = really close the task's window and wipe its session. */
@@ -173,6 +182,10 @@ ipcMain.handle('tasks:show', async (_e, taskId: string, label?: string) => {
   const { session } = await import('electron')
   const ses = session.fromPartition(partition)
   await ses.clearStorageData()
+  // Same proxy the hidden tab used, so the visible window is the same connection.
+  const proxy = snap.proxy
+  await ses.setProxy(proxy ? { proxyRules: proxy.server } : { mode: 'direct' })
+  await ses.closeAllConnections().catch(() => {})
   for (const c of snap.cookies) {
     const host = c.domain.replace(/^\./, '')
     await ses.cookies.set({
@@ -189,6 +202,15 @@ ipcMain.handle('tasks:show', async (_e, taskId: string, label?: string) => {
     webPreferences: { partition, contextIsolation: true, nodeIntegration: false, sandbox: true }
   })
   w.webContents.setWindowOpenHandler(({ url }) => { void w.loadURL(url); return { action: 'deny' } })
+  // Answer the proxy's login prompt with the saved username/password. Give up after
+  // two tries so a wrong password doesn't loop.
+  let proxyLogins = 0
+  w.webContents.on('login', (event, _details, authInfo, callback) => {
+    if (!authInfo.isProxy || !proxy?.username) return
+    event.preventDefault()
+    if (++proxyLogins > 2) return callback()
+    callback(proxy.username, proxy.password ?? '')
+  })
   taskWindows.set(taskId, w)
   // Closing the window only hides it, so the page keeps everything (form input, cart, scroll,
   // where you navigated). Show brings the same window back. Only Stop clears it.
@@ -218,7 +240,7 @@ ipcMain.handle('orders:clear', async () => {
 app.whenReady().then(() => {
   // macOS ignores the window icon; without this the Dock shows the default Electron one.
   if (process.platform === 'darwin') app.dock?.setIcon(ICON)
-  void store.resetRunningTasks().finally(createWindow)
+  void Promise.allSettled([store.resetRunningTasks(), loadProxy()]).finally(createWindow)
   app.on('activate', () => {
     if (!win) createWindow()
   })
