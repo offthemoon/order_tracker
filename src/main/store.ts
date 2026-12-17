@@ -4,6 +4,7 @@ import { promises as fs } from 'fs'
 import { basename, join } from 'path'
 import type { ImapAccount, Order, PublicAccount } from '../shared/types'
 import { repairOrderNumbers, repairTracking } from './parser'
+import { sanitizeGroups, type TaskGroup, type TaskStatus } from '../shared/tasks'
 
 interface StoredAccount extends Omit<ImapAccount, 'password'> {
   /** base64 of safeStorage-encrypted password (OS keychain-backed). */
@@ -15,6 +16,8 @@ interface DB {
   orders: Order[]
   /** IMAP UIDs already processed, keyed by `${user}|${mailbox}|${uidValidity}` */
   seen: Record<string, number[]>
+  /** Task groups (2.0). */
+  taskGroups?: TaskGroup[]
   /** v1 single-account field, migrated on load. */
   settings?: Omit<StoredAccount, 'id'> | null
 }
@@ -216,6 +219,41 @@ export async function addFolder(accountId: string, folder: string): Promise<Publ
   if (a.mailbox !== folder && !(a.extraMailboxes ?? []).includes(folder)) a.extraMailboxes = [...(a.extraMailboxes ?? []), folder]
   await save()
   return db.accounts.map(toPublic)
+}
+
+export async function getTaskGroups(): Promise<TaskGroup[]> {
+  return sanitizeGroups((await load()).taskGroups ?? [])
+}
+
+/** Replaces all task groups. Cleans the data and enforces the per-group cap. */
+export async function setTaskGroups(groups: unknown): Promise<TaskGroup[]> {
+  const db = await load()
+  db.taskGroups = sanitizeGroups(groups)
+  await save()
+  return db.taskGroups
+}
+
+/** Set one task's status (from the hidden-browser runner). Returns false if nothing changed. */
+export async function setTaskStatus(taskId: string, status: TaskStatus): Promise<boolean> {
+  const db = await load()
+  for (const g of db.taskGroups ?? []) {
+    const t = g.tasks.find(x => x.id === taskId)
+    if (t) {
+      if (t.status === status) return false
+      t.status = status
+      await save()
+      return true
+    }
+  }
+  return false
+}
+
+/** After a restart no hidden tabs are open, so tasks left 'running' go back to idle. */
+export async function resetRunningTasks(): Promise<void> {
+  const db = await load()
+  let changed = false
+  for (const g of db.taskGroups ?? []) for (const t of g.tasks) if (t.status === 'running') { t.status = 'idle'; changed = true }
+  if (changed) await save()
 }
 
 export async function clearAll(): Promise<void> {

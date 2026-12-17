@@ -3,9 +3,10 @@ import type { Order, OrderStatus, PublicAccount, SyncProgress } from '@shared/ty
 import Accounts from './components/Accounts'
 import Dashboard from './components/Dashboard'
 import FindMissing from './components/FindMissing'
+import Tasks from './components/Tasks'
 import logo from './assets/summit.svg'
 
-type View = 'loading' | 'accounts' | 'dashboard' | 'find'
+type View = 'loading' | 'accounts' | 'dashboard' | 'find' | 'tasks'
 
 export default function App() {
   const [view, setView] = useState<View>('loading')
@@ -60,7 +61,15 @@ export default function App() {
   return (
     <div className="app">
       <header>
-        <div className="brand"><img className="logo" src={logo} alt="" /> Summit Order Tracking</div>
+        <div className="brand-nav">
+          <div className="brand"><img className="logo" src={logo} alt="" /> Summit Order Tracking</div>
+          {(view === 'dashboard' || view === 'tasks') && (
+            <nav className="mainnav" aria-label="Sections">
+              <button className={view === 'dashboard' ? 'on' : ''} aria-current={view === 'dashboard' ? 'page' : undefined} onClick={() => setView('dashboard')}>Orders</button>
+              <button className={view === 'tasks' ? 'on' : ''} aria-current={view === 'tasks' ? 'page' : undefined} onClick={() => setView('tasks')}>Tasks</button>
+            </nav>
+          )}
+        </div>
         {view === 'dashboard' && (
           <div className="head-actions">
             <span className="muted small" title={accounts.map(a => a.user).join('\n')}>
@@ -78,7 +87,9 @@ export default function App() {
         <div className={`notice ${status.kind} banner`} onClick={() => setStatus(null)}>{status.text}</div>
       )}
 
-      {view === 'find' ? (
+      {view === 'tasks' ? (
+        <Tasks accounts={accounts} />
+      ) : view === 'find' ? (
         <FindMissing
           onAccountsChange={setAccounts}
           onSync={() => { setView('dashboard'); runSync() }}

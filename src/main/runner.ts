@@ -1,0 +1,217 @@
+// Task runner: loads each task's link in a hidden browser.
+// One headless Chromium (the user's installed Edge or Chrome) is shared; every task gets
+// its own isolated context (separate cookies/storage). No Electron imports here, so it can
+// be tested on its own.
+
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core'
+import type { RunUpdate } from '../shared/tasks'
+export type { RunPhase, RunUpdate } from '../shared/tasks'
+
+export interface StartJob {
+  taskId: string
+  url: string
+}
+
+export interface RunnerOptions {
+  /** How many tabs may be loading at the same time. Open tabs don't count. */
+  maxConcurrentLoads: number
+  /** Hard cap on tabs open or loading at once. */
+  maxOpen: number
+  /** Skip images, video and fonts to save memory and bandwidth. */
+  blockHeavyAssets: boolean
+  timeoutMs: number
+  /** Browsers to try, in order. 'msedge' is always present on Windows. */
+  channels: string[]
+  /** Use this browser binary instead (tests, or a custom install). */
+  executablePath?: string
+}
+
+export const DEFAULT_RUNNER_OPTIONS: RunnerOptions = {
+  maxConcurrentLoads: 6,
+  maxOpen: 100,
+  blockHeavyAssets: true,
+  timeoutMs: 45_000,
+  channels: ['msedge', 'chrome']
+}
+
+interface Slot {
+  context: BrowserContext
+  page: Page
+}
+
+const HEAVY = new Set(['image', 'media', 'font'])
+
+export function validLink(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim())
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString() : null
+  } catch {
+    return null
+  }
+}
+
+export class TaskRunner {
+  private opts: RunnerOptions
+  private browser: Browser | null = null
+  private launching: Promise<Browser> | null = null
+  private queue: StartJob[] = []
+  private loading = new Set<string>()
+  private open = new Map<string, Slot>()
+  /** Bumped when a task is stopped, so a load that finishes afterwards is thrown away. */
+  private gen = new Map<string, number>()
+
+  constructor(private onUpdate: (u: RunUpdate) => void, opts: Partial<RunnerOptions> = {}) {
+    this.opts = { ...DEFAULT_RUNNER_OPTIONS, ...opts }
+  }
+
+  private emit(u: Omit<RunUpdate, 'at'>): void {
+    this.onUpdate({ ...u, at: new Date().toISOString() })
+  }
+
+  /** Tasks queued, loading or open. */
+  get active(): number {
+    return this.queue.length + this.loading.size + this.open.size
+  }
+
+  isActive(taskId: string): boolean {
+    return this.open.has(taskId) || this.loading.has(taskId) || this.queue.some(j => j.taskId === taskId)
+  }
+
+  start(jobs: StartJob[]): void {
+    for (const job of jobs) {
+      if (this.isActive(job.taskId)) continue
+      const url = validLink(job.url)
+      if (!url) {
+        this.emit({ taskId: job.taskId, phase: 'error', error: 'No valid link. Add an http(s) link to this task.' })
+        continue
+      }
+      if (this.active >= this.opts.maxOpen) {
+        this.emit({ taskId: job.taskId, phase: 'error', error: `Limit reached: ${this.opts.maxOpen} tabs open at once. Stop some first.` })
+        continue
+      }
+      this.queue.push({ taskId: job.taskId, url })
+      this.emit({ taskId: job.taskId, phase: 'queued' })
+    }
+    this.pump()
+  }
+
+  async stop(taskIds: string[]): Promise<void> {
+    for (const id of taskIds) {
+      this.gen.set(id, (this.gen.get(id) ?? 0) + 1)
+      const wasQueued = this.queue.some(j => j.taskId === id)
+      this.queue = this.queue.filter(j => j.taskId !== id)
+      const slot = this.open.get(id)
+      this.open.delete(id)
+      this.loading.delete(id)
+      if (slot) await slot.context.close().catch(() => {})
+      if (slot || wasQueued) this.emit({ taskId: id, phase: 'stopped' })
+    }
+    this.pump()
+    await this.closeIfIdle()
+  }
+
+  async shutdown(): Promise<void> {
+    this.queue = []
+    const ids = [...this.open.keys(), ...this.loading]
+    for (const id of ids) this.gen.set(id, (this.gen.get(id) ?? 0) + 1)
+    this.open.clear()
+    this.loading.clear()
+    await this.browser?.close().catch(() => {})
+    this.browser = null
+  }
+
+  /** Cookies and current URL of an open task, for showing it in a visible window. */
+  async snapshot(taskId: string): Promise<{ url: string; cookies: Awaited<ReturnType<BrowserContext['cookies']>> } | null> {
+    const slot = this.open.get(taskId)
+    if (!slot) return null
+    return { url: slot.page.url(), cookies: await slot.context.cookies() }
+  }
+
+  private pump(): void {
+    while (this.loading.size < this.opts.maxConcurrentLoads && this.queue.length) {
+      const job = this.queue.shift()!
+      this.loading.add(job.taskId)
+      void this.load(job)
+    }
+  }
+
+  private async getBrowser(): Promise<Browser> {
+    if (this.browser?.isConnected()) return this.browser
+    if (this.launching) return this.launching
+    this.launching = (async () => {
+      const tries: Array<() => Promise<Browser>> = this.opts.executablePath
+        ? [() => chromium.launch({ headless: true, executablePath: this.opts.executablePath })]
+        : this.opts.channels.map(channel => () => chromium.launch({ headless: true, channel }))
+      let last: unknown
+      for (const t of tries) {
+        try {
+          const b = await t()
+          b.on('disconnected', () => this.onBrowserGone(b))
+          this.browser = b
+          return b
+        } catch (e) {
+          last = e
+        }
+      }
+      throw new Error(`Couldn't start a browser. Install Microsoft Edge or Google Chrome. (${(last as Error)?.message?.split('\n')[0] ?? 'unknown error'})`)
+    })()
+    try {
+      return await this.launching
+    } finally {
+      this.launching = null
+    }
+  }
+
+  private onBrowserGone(b: Browser): void {
+    if (this.browser !== b) return
+    this.browser = null
+    for (const id of this.open.keys()) this.emit({ taskId: id, phase: 'error', error: 'The hidden browser closed.' })
+    this.open.clear()
+  }
+
+  private async load(job: StartJob): Promise<void> {
+    const myGen = this.gen.get(job.taskId) ?? 0
+    const current = () => (this.gen.get(job.taskId) ?? 0) === myGen
+    let context: BrowserContext | null = null
+    try {
+      this.emit({ taskId: job.taskId, phase: 'loading', url: job.url })
+      const browser = await this.getBrowser()
+      context = await browser.newContext()
+      if (this.opts.blockHeavyAssets) {
+        await context.route('**/*', route =>
+          HEAVY.has(route.request().resourceType()) ? route.abort() : route.continue())
+      }
+      const page = await context.newPage()
+      const resp = await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: this.opts.timeoutMs })
+      if (!current()) { await context.close().catch(() => {}); return }
+      this.open.set(job.taskId, { context, page })
+      const info = async () => ({ title: await page.title().catch(() => ''), url: page.url() })
+      this.emit({ taskId: job.taskId, phase: 'open', httpStatus: resp?.status(), ...(await info()) })
+      // Keep the row current if the page navigates or finishes loading later.
+      page.on('load', async () => {
+        if (this.open.get(job.taskId)?.page === page) this.emit({ taskId: job.taskId, phase: 'open', ...(await info()) })
+      })
+      page.on('crash', () => {
+        if (this.open.get(job.taskId)?.page !== page) return
+        this.open.delete(job.taskId)
+        this.emit({ taskId: job.taskId, phase: 'error', error: 'The page crashed.' })
+      })
+    } catch (e) {
+      await context?.close().catch(() => {})
+      if (current()) this.emit({ taskId: job.taskId, phase: 'error', error: (e as Error).message.split('\n')[0] })
+    } finally {
+      this.loading.delete(job.taskId)
+      this.pump()
+      await this.closeIfIdle()
+    }
+  }
+
+  /** Free the browser's memory when nothing is running. */
+  private async closeIfIdle(): Promise<void> {
+    if (this.active === 0 && this.browser) {
+      const b = this.browser
+      this.browser = null
+      await b.close().catch(() => {})
+    }
+  }
+}

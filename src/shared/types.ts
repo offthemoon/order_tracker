@@ -1,3 +1,4 @@
+import type { RunUpdate, TaskGroup } from './tasks'
 // Shared between main, preload and renderer. No Node/DOM imports here.
 
 export type OrderStatus =
@@ -125,6 +126,16 @@ export interface Api {
   testConnection(a: ImapAccount): Promise<{ ok: boolean; error?: string }>
   sync(): Promise<SyncResult>
   getOrders(): Promise<Order[]>
+  getTaskGroups(): Promise<TaskGroup[]>
+  /** Saves all task groups; returns them as stored (cleaned, capped at 100 tasks each). */
+  saveTaskGroups(groups: TaskGroup[]): Promise<TaskGroup[]>
+  /** Load each task's link in its own hidden browser session. */
+  startTasks(jobs: { taskId: string; url: string }[]): Promise<void>
+  stopTasks(taskIds: string[]): Promise<void>
+  /** Toggle a running task's visible window. Resolves true if it is now on screen. */
+  showTask(taskId: string, label?: string): Promise<boolean>
+  onTaskWindow(cb: (s: { taskId: string; visible: boolean }) => void): () => void
+  onTaskUpdate(cb: (u: RunUpdate) => void): () => void
   setOrderStatus(id: string, status: OrderStatus): Promise<Order[]>
   /** 'auto' = drop manual override, go back to status from emails. */
   setOrderStatuses(ids: string[], status: OrderStatus | 'auto'): Promise<Order[]>

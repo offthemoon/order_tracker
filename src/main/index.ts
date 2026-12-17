@@ -4,6 +4,8 @@ import type { ImapAccount, OrderStatus } from '../shared/types'
 import * as store from './store'
 import { diagnose, syncAll, testConnection } from './imap'
 import { removeAccount, setStatuses } from './parser'
+import { TaskRunner, type StartJob } from './runner'
+import { PHASE_STATUS, type RunUpdate } from '../shared/tasks'
 
 // saved passwords don't change. What people see comes from productName.
 app.setName('order-tracker')
@@ -46,6 +48,11 @@ function createWindow(): void {
       sandbox: false
     }
   })
+  // Hidden task windows still count as open windows, so quit when the main window closes.
+  win.on('closed', () => {
+    win = null
+    if (process.platform !== 'darwin') app.quit()
+  })
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url)
     return { action: 'deny' }
@@ -78,6 +85,8 @@ ipcMain.handle('orders:sync', async () => {
   }
 })
 ipcMain.handle('orders:get', () => store.getOrders())
+ipcMain.handle('tasks:get', () => store.getTaskGroups())
+ipcMain.handle('tasks:save', (_e, groups: unknown) => store.setTaskGroups(groups))
 ipcMain.handle('store:notice', () => store.takeNotice())
 ipcMain.handle('store:openFolder', () => shell.openPath(store.dataFolder()))
 ipcMain.handle('diagnose', (_e, term: string) => diagnose(term))
@@ -113,6 +122,94 @@ ipcMain.handle('clipboard:copyImage', async (_e, r: { x: number; y: number; widt
   })
   clipboard.writeImage(image)
 })
+// ---- Hidden browser for tasks ----
+const runner = new TaskRunner((u: RunUpdate) => {
+  win?.webContents.send('tasks:update', u)
+  void store.setTaskStatus(u.taskId, PHASE_STATUS[u.phase]).catch(() => {})
+}, { executablePath: process.env.SUMMIT_BROWSER_PATH || undefined })
+const taskWindows = new Map<string, BrowserWindow>()
+let quitting = false
+
+/** Stop = really close the task's window and wipe its session. */
+async function destroyTaskWindow(taskId: string): Promise<void> {
+  const w = taskWindows.get(taskId)
+  taskWindows.delete(taskId)
+  if (w && !w.isDestroyed()) {
+    const ses = w.webContents.session
+    w.destroy()
+    await ses.clearStorageData().catch(() => {})
+  }
+}
+
+ipcMain.handle('tasks:start', (_e, jobs: StartJob[]) => {
+  if (!Array.isArray(jobs)) return
+  runner.start(jobs.filter(j => j && typeof j.taskId === 'string' && typeof j.url === 'string').slice(0, 500))
+})
+ipcMain.handle('tasks:stop', async (_e, ids: string[]) => {
+  if (!Array.isArray(ids)) return
+  for (const id of ids) await destroyTaskWindow(id)
+  await runner.stop(ids.filter(i => typeof i === 'string'))
+})
+const sendWindowState = (taskId: string, visible: boolean) =>
+  win?.webContents.send('tasks:window', { taskId, visible })
+
+// Eye button: opens the task's page in a visible window that carries over its cookies.
+// Pressing it again while the window is on screen hides it (state kept).
+ipcMain.handle('tasks:show', async (_e, taskId: string, label?: string) => {
+  const existing = taskWindows.get(taskId)
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isVisible() && !existing.isMinimized()) {
+      existing.hide()
+      return false
+    }
+    if (existing.isMinimized()) existing.restore()
+    existing.show()
+    existing.focus()
+    return true
+  }
+  const snap = await runner.snapshot(taskId)
+  if (!snap) throw new Error('This task isn\'t open. Start it first.')
+  const partition = `task-${taskId}`
+  const { session } = await import('electron')
+  const ses = session.fromPartition(partition)
+  await ses.clearStorageData()
+  for (const c of snap.cookies) {
+    const host = c.domain.replace(/^\./, '')
+    await ses.cookies.set({
+      url: `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`,
+      name: c.name, value: c.value, path: c.path,
+      domain: c.domain.startsWith('.') ? c.domain : undefined,
+      secure: c.secure, httpOnly: c.httpOnly,
+      expirationDate: c.expires > 0 ? c.expires : undefined,
+      sameSite: c.sameSite === 'Strict' ? 'strict' : c.sameSite === 'Lax' ? 'lax' : 'no_restriction'
+    }).catch(() => {})
+  }
+  const w = new BrowserWindow({
+    width: 1200, height: 800, title: label || 'Task', icon: ICON, backgroundColor: '#ffffff',
+    webPreferences: { partition, contextIsolation: true, nodeIntegration: false, sandbox: true }
+  })
+  w.webContents.setWindowOpenHandler(({ url }) => { void w.loadURL(url); return { action: 'deny' } })
+  taskWindows.set(taskId, w)
+  // Closing the window only hides it, so the page keeps everything (form input, cart, scroll,
+  // where you navigated). Show brings the same window back. Only Stop clears it.
+  w.on('close', e => {
+    if (quitting) return
+    e.preventDefault()
+    w.hide()
+  })
+  w.on('closed', () => {
+    if (taskWindows.get(taskId) === w) taskWindows.delete(taskId)
+    sendWindowState(taskId, false)
+  })
+  w.on('hide', () => sendWindowState(taskId, false))
+  w.on('minimize', () => sendWindowState(taskId, false))
+  w.on('show', () => sendWindowState(taskId, true))
+  w.on('restore', () => sendWindowState(taskId, true))
+  sendWindowState(taskId, true)
+  await w.loadURL(snap.url).catch(() => {})
+  return true
+})
+
 ipcMain.handle('orders:clear', async () => {
   await store.clearAll()
   return []
@@ -121,10 +218,18 @@ ipcMain.handle('orders:clear', async () => {
 app.whenReady().then(() => {
   // macOS ignores the window icon; without this the Dock shows the default Electron one.
   if (process.platform === 'darwin') app.dock?.setIcon(ICON)
-  createWindow()
+  void store.resetRunningTasks().finally(createWindow)
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (!win) createWindow()
   })
+})
+let shutDown = false
+app.on('before-quit', e => {
+  quitting = true
+  if (shutDown) return
+  e.preventDefault()
+  shutDown = true
+  void runner.shutdown().finally(() => app.quit())
 })
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
